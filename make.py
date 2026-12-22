@@ -58,7 +58,7 @@ import android.widget.LinearLayout
 class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 200, 48, 48) }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 500, 48, 48) }
         box.addView(Button(this).apply { text = "Старт"; setOnClickListener { start() } })
         box.addView(Button(this).apply {
             text = "Стоп"
