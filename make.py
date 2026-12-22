@@ -29,7 +29,8 @@ F["app/src/main/AndroidManifest.xml"] = '''<manifest xmlns:android="http://schem
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
-    <queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>
+    <queries><intent><action android:name="android.speech.RecognitionService" /></intent>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>
     <application android:label="Субтитри UA">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
@@ -97,6 +98,8 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.speech.*
+import android.speech.tts.TextToSpeech
+import java.util.Locale
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
@@ -108,6 +111,8 @@ class CaptureService : Service() {
     private var projection: MediaProjection? = null
     private var record: AudioRecord? = null
     private var recognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var voiceReady = false
     private var readEnd: ParcelFileDescriptor? = null
     @Volatile private var out: ParcelFileDescriptor.AutoCloseOutputStream? = null
     @Volatile private var running = false
@@ -127,6 +132,17 @@ class CaptureService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         running = true
         showOverlay()
+        tts = TextToSpeech(this) { status ->
+            val t = tts
+            if (status == TextToSpeech.SUCCESS && t != null &&
+                t.setLanguage(Locale("uk", "UA")) >= TextToSpeech.LANG_AVAILABLE) {
+                // ASSISTANT не захоплюється, тому апка не чує власний голос
+                t.setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                voiceReady = true
+            } else show("Немає українського голосу. Встановіть його в налаштуваннях синтезу мовлення.")
+        }
         projection = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(Activity.RESULT_OK, data)
         projection?.registerCallback(object : MediaProjection.Callback() {
@@ -191,8 +207,8 @@ class CaptureService : Service() {
         recognizer = rec
         rec.setRecognitionListener(object : RecognitionListener {
             override fun onPartialResults(b: Bundle) = translate(b)
-            override fun onSegmentResults(b: Bundle) = translate(b)
-            override fun onResults(b: Bundle) { translate(b); again() }
+            override fun onSegmentResults(b: Bundle) = translate(b, true)
+            override fun onResults(b: Bundle) { translate(b, true); again() }
             override fun onEndOfSegmentedSession() = again()
             override fun onError(error: Int) {
                 if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
@@ -219,9 +235,16 @@ class CaptureService : Service() {
 
     private fun again() { main.removeCallbacksAndMessages("again"); main.postDelayed({ listen() }, "again", 500) }
 
-    private fun translate(b: Bundle) {
+    private fun translate(b: Bundle, speak: Boolean = false) {
         val text = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
-        if (text.isNotBlank()) translator.translate(text.takeLast(200)).addOnSuccessListener { show(it) }
+        if (text.isNotBlank()) translator.translate(text.takeLast(500)).addOnSuccessListener {
+            show(it)
+            val t = tts
+            if (speak && voiceReady && running && t != null) {
+                t.setSpeechRate(if (t.isSpeaking) 1.4f else 1.1f)
+                t.speak(it, TextToSpeech.QUEUE_ADD, null, "s")
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -234,6 +257,7 @@ class CaptureService : Service() {
         view?.let { getSystemService(WindowManager::class.java).removeView(it) }
         view = null
         translator.close()
+        tts?.shutdown()
     }
 }
 '''
