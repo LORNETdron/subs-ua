@@ -23,6 +23,7 @@ android {
 }
 dependencies {
     implementation("com.google.mlkit:translate:17.0.3")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.alphacephei:vosk-android:0.3.47")
     implementation("net.java.dev.jna:jna:5.13.0@aar")
     implementation(files("libs/sherpa-onnx.aar"))
@@ -131,6 +132,109 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
     }
 }
 '''
+F["app/src/main/java/ua/subs/ScreenReader.kt"] = '''package ua.subs
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.os.*
+import android.view.WindowManager
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+// Читає англійські субтитри з області відео
+class ScreenReader(private val context: Context, private val projection: MediaProjection,
+                   private val onPhrase: (String) -> Unit) {
+    private val main = Handler(Looper.getMainLooper())
+    private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private var display: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private var width = 0
+    private var height = 0
+    private var busy = false
+    private var closed = false
+    private var seen = ""
+    private var spoken = listOf<String>()
+    private var changedAt = 0L
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (closed) return
+            resize()
+            grab()
+            main.postDelayed(this, 400)
+        }
+    }
+
+    fun start() { main.post(tick) }
+
+    private fun resize() {
+        val b = context.getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
+        if (b.width() == width && b.height() == height) return
+        width = b.width(); height = b.height()
+        val next = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val d = display
+        if (d == null) display = projection.createVirtualDisplay("subs", width, height,
+            context.resources.displayMetrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, next.surface, null, null)
+        else { d.resize(width, height, context.resources.displayMetrics.densityDpi); d.surface = next.surface }
+        reader?.close()
+        reader = next
+    }
+
+    private fun grab() {
+        if (busy) return
+        val image = reader?.acquireLatestImage()
+        if (image == null) { settle(); return }
+        val plane = image.planes[0]
+        val full = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, image.height, Bitmap.Config.ARGB_8888)
+        full.copyPixelsFromBuffer(plane.buffer)
+        image.close()
+        // вертикально відео зверху, горизонтально субтитри внизу
+        val top = if (height > width) height * 10 / 100 else height * 55 / 100
+        val bottom = if (height > width) height * 40 / 100 else height * 96 / 100
+        val crop = Bitmap.createBitmap(full, 0, top, width, bottom - top)
+        busy = true
+        ocr.process(InputImage.fromBitmap(crop, 0))
+            .addOnSuccessListener { result ->
+                // субтитри це центровані рядки; решту (кнопки, логотипи) відкидаємо
+                val text = result.textBlocks.flatMap { it.lines }.filter {
+                    val r = it.boundingBox
+                    r != null && Math.abs(r.centerX() - width / 2) < width / 5 && it.text.contains(" ")
+                }.joinToString(" ") { it.text }
+                if (text != seen) { seen = text; changedAt = SystemClock.elapsedRealtime() }
+                else settle()
+            }
+            .addOnCompleteListener { busy = false }
+    }
+
+    // озвучуємо лише нові слова, коли текст перестав змінюватися
+    private fun settle() {
+        if (closed || seen.isBlank() || SystemClock.elapsedRealtime() - changedAt < 350) return
+        val words = seen.split(" ").filter { it.isNotBlank() }
+        val keys = words.map { w -> w.lowercase().filter { it.isLetterOrDigit() } }
+        var overlap = minOf(keys.size, spoken.size)
+        while (overlap > 0 && spoken.takeLast(overlap) != keys.take(overlap)) overlap--
+        val fresh = words.drop(overlap)
+        if (fresh.size < 2 || spoken.joinToString(" ").contains(keys.joinToString(" "))) return
+        spoken = keys
+        onPhrase(fresh.joinToString(" "))
+    }
+
+    fun close() {
+        closed = true
+        main.removeCallbacks(tick)
+        display?.release()
+        reader?.close()
+        ocr.close()
+    }
+}
+'''
 F["app/src/main/java/ua/subs/MainActivity.kt"] = '''package ua.subs
 
 import android.Manifest
@@ -151,6 +255,7 @@ import java.util.Locale
 
 class MainActivity : Activity() {
     private var voice: Voice? = null
+    private var ocr = true
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -168,9 +273,10 @@ class MainActivity : Activity() {
             box.addView(this, LinearLayout.LayoutParams(-1, 170).apply { bottomMargin = 32 })
         }
         box.addView(label("Субтитри UA", 34f, Color.WHITE))
-        box.addView(label("Переклад англійських відео українською. Натисніть «Почати» й увімкніть відео.", 16f, 0xFFA8B3BD.toInt()))
+        box.addView(label("Переклад англійських відео українською. Увімкніть на відео англійські субтитри.", 16f, 0xFFA8B3BD.toInt()))
         val status = label("", 15f, 0xFFFFC857.toInt())
-        button("▶  Почати", 0xFF1F8A5B.toInt()) { start() }
+        button("▶  Читати субтитри", 0xFF1F8A5B.toInt()) { ocr = true; start() }
+        button("🎧  Слухати звук (без субтитрів)", 0xFF2D5D8A.toInt()) { ocr = false; start() }
         button("■  Зупинити", 0xFFB23A48.toInt()) { stopService(Intent(this, CaptureService::class.java)) }
         button("🔊  Перевірити голос", 0xFF2D3640.toInt()) {
             val phrase = "Привіт! Український голос працює."
@@ -197,7 +303,7 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         if (request == 2 && result == RESULT_OK && data != null) {
-            startForegroundService(Intent(this, CaptureService::class.java).putExtra("data", data))
+            startForegroundService(Intent(this, CaptureService::class.java).putExtra("data", data).putExtra("ocr", ocr))
             moveTaskToBack(true)
         }
     }
@@ -230,6 +336,8 @@ class CaptureService : Service() {
     private var projection: MediaProjection? = null
     private var record: AudioRecord? = null
     private var voice: Voice? = null
+    private var ocr = false
+    private var screen: ScreenReader? = null
     @Volatile private var running = false
     private val translator = Translation.getClient(
         TranslatorOptions.Builder().setSourceLanguage(TranslateLanguage.ENGLISH)
@@ -246,6 +354,7 @@ class CaptureService : Service() {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now).build(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         running = true
+        ocr = intent.getBooleanExtra("ocr", false)
         showOverlay()
         voice = Voice(this) { m -> if (m.startsWith("Помилка")) show(m) }
         projection = getSystemService(MediaProjectionManager::class.java)
@@ -255,10 +364,27 @@ class CaptureService : Service() {
         }, main)
         show("Завантажую модель перекладу…")
         translator.downloadModelIfNeeded()
-            .addOnSuccessListener { if (running) capture() }
+            .addOnSuccessListener { if (running) { if (ocr) read() else capture() } }
             .addOnFailureListener { show("Не вдалося завантажити модель: " + it.message) }
         return START_NOT_STICKY
     }
+
+    private fun read() {
+        screen = ScreenReader(this, projection!!) { finish(it) }.also { it.start() }
+        show("Читаю субтитри. Увімкніть англійські субтитри на відео.")
+    }
+
+    override fun onConfigurationChanged(c: android.content.res.Configuration) {
+        super.onConfigurationChanged(c)
+        val v = view ?: return
+        val p = v.layoutParams as WindowManager.LayoutParams
+        p.gravity = place()
+        getSystemService(WindowManager::class.java).updateViewLayout(v, p)
+    }
+
+    // горизонтально субтитри відео внизу, тому наша смужка зверху
+    private fun place() = if (ocr && resources.configuration.orientation ==
+        android.content.res.Configuration.ORIENTATION_LANDSCAPE) Gravity.TOP else Gravity.BOTTOM
 
     private fun showOverlay() {
         view = TextView(this).apply {
@@ -268,7 +394,7 @@ class CaptureService : Service() {
         val p = WindowManager.LayoutParams(-1, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT)
-        p.gravity = Gravity.BOTTOM; p.y = 200; p.alpha = 0.8f
+        p.gravity = place(); p.y = 200; p.alpha = 0.8f
         getSystemService(WindowManager::class.java).addView(view, p)
     }
 
@@ -370,6 +496,7 @@ class CaptureService : Service() {
 
     override fun onDestroy() {
         running = false
+        screen?.close()
         main.removeCallbacksAndMessages(null)
         try { record?.stop() } catch (e: Exception) { }
         projection?.stop()
