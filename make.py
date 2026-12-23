@@ -103,6 +103,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 import java.io.File
 import org.json.JSONObject
@@ -119,6 +120,13 @@ class CaptureService : Service() {
     private var projection: MediaProjection? = null
     private var record: AudioRecord? = null
     private var tts: TextToSpeech? = null
+    private var utterance = 0
+    private val speechAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+    // поки озвучуємо, Android робить відео тихішим
+    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+        .setAudioAttributes(speechAttrs).build()
     @Volatile private var voiceReady = false
     @Volatile private var running = false
     private val translator = Translation.getClient(
@@ -142,9 +150,13 @@ class CaptureService : Service() {
             if (status == TextToSpeech.SUCCESS && t != null &&
                 t.setLanguage(Locale("uk", "UA")) >= TextToSpeech.LANG_AVAILABLE) {
                 // ASSISTANT не захоплюється, тому апка не чує власний голос
-                t.setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                t.setAudioAttributes(speechAttrs)
+                t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String) {}
+                    override fun onDone(id: String) = release(id)
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(id: String) = release(id)
+                })
                 voiceReady = true
             } else show("Немає українського голосу. Встановіть його в налаштуваннях синтезу мовлення.")
         }
@@ -158,6 +170,12 @@ class CaptureService : Service() {
             .addOnSuccessListener { if (running) capture() }
             .addOnFailureListener { show("Не вдалося завантажити модель: " + it.message) }
         return START_NOT_STICKY
+    }
+
+    private fun release(id: String) {
+        main.post {
+            if (id == "s$utterance") getSystemService(AudioManager::class.java).abandonAudioFocusRequest(focus)
+        }
     }
 
     private fun showOverlay() {
@@ -208,7 +226,12 @@ class CaptureService : Service() {
                         last = ""
                     } else {
                         val part = JSONObject(rec.partialResult).optString("partial")
-                        if (part.length > last.length + 12) { last = part; translate(part, false) }
+                        if (part.split(" ").size >= 10) {
+                            // не чекаємо паузи: озвучуємо фразу одразу
+                            translate(JSONObject(rec.finalResult).optString("text"), true)
+                            rec.reset()
+                            last = ""
+                        } else if (part.length > last.length + 12) { last = part; translate(part, false) }
                     }
                 }
             } catch (e: Exception) {
@@ -232,12 +255,13 @@ class CaptureService : Service() {
     }
 
     private fun translate(text: String, speak: Boolean) {
-        if (running && text.isNotBlank()) translator.translate(text.takeLast(500)).addOnSuccessListener {
+        if (running && text.trim().contains(" ")) translator.translate(text.takeLast(500)).addOnSuccessListener {
             show(it)
             val t = tts
             if (speak && voiceReady && running && t != null) {
                 t.setSpeechRate(if (t.isSpeaking) 1.4f else 1.1f)
-                t.speak(it, TextToSpeech.QUEUE_ADD, null, "s")
+                getSystemService(AudioManager::class.java).requestAudioFocus(focus)
+                t.speak(it, TextToSpeech.QUEUE_ADD, null, "s${++utterance}")
             }
         }
     }
@@ -251,6 +275,7 @@ class CaptureService : Service() {
         view = null
         translator.close()
         tts?.shutdown()
+        getSystemService(AudioManager::class.java).abandonAudioFocusRequest(focus)
     }
 }
 '''
