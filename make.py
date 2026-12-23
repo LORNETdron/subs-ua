@@ -25,6 +25,7 @@ dependencies {
     implementation("com.google.mlkit:translate:17.0.3")
     implementation("com.alphacephei:vosk-android:0.3.47")
     implementation("net.java.dev.jna:jna:5.13.0@aar")
+    implementation(files("libs/sherpa-onnx.aar"))
 }
 '''
 F["app/src/main/AndroidManifest.xml"] = '''<manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -35,7 +36,7 @@ F["app/src/main/AndroidManifest.xml"] = '''<manifest xmlns:android="http://schem
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <queries><intent><action android:name="android.speech.RecognitionService" /></intent>
         <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>
-    <application android:label="Субтитри UA" android:theme="@android:style/Theme.Material.NoActionBar">
+    <application android:allowAudioPlaybackCapture="false" android:label="Субтитри UA" android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -45,6 +46,90 @@ F["app/src/main/AndroidManifest.xml"] = '''<manifest xmlns:android="http://schem
         <service android:name=".CaptureService" android:foregroundServiceType="mediaProjection" />
     </application>
 </manifest>
+'''
+F["app/src/main/java/ua/subs/Voice.kt"] = '''package ua.subs
+
+import android.content.Context
+import android.media.*
+import com.k2fsa.sherpa.onnx.*
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+// Власний український голос (Piper), працює без інтернету
+class Voice(context: Context, private val onState: (String) -> Unit) {
+    private val app = context.applicationContext
+    private val exec = Executors.newSingleThreadExecutor()
+    private val latest = AtomicInteger()
+    @Volatile private var closed = false
+    private var engine: OfflineTts? = null
+    private val audio = app.getSystemService(AudioManager::class.java)
+    private val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+        .setAudioAttributes(attrs).build()
+
+    init {
+        exec.execute {
+            try {
+                val dir = File(app.filesDir, "voice")
+                val ok = File(app.filesDir, "voice.ok")
+                if (!ok.exists()) { copy("voice", dir); ok.createNewFile() }
+                val vits = OfflineTtsVitsModelConfig(model = File(dir, "uk_UA-lada-x_low.onnx").path,
+                    tokens = File(dir, "tokens.txt").path, dataDir = File(dir, "espeak-ng-data").path)
+                engine = OfflineTts(config = OfflineTtsConfig(model = OfflineTtsModelConfig(vits = vits, numThreads = 2)))
+                onState("Український голос готовий")
+            } catch (e: Throwable) { onState("Помилка голосу: " + e.message) }
+        }
+    }
+
+    fun speak(text: String) {
+        if (closed) return
+        val id = latest.incrementAndGet()
+        exec.execute {
+            // якщо вже є дві новіші фрази, цю пропускаємо
+            if (closed || latest.get() - id >= 2) return@execute
+            try {
+                val a = engine?.generate(text, 0, if (latest.get() > id) 1.5f else 1.2f) ?: return@execute
+                play(a.samples, a.sampleRate)
+            } catch (e: Throwable) { onState("Помилка озвучки: " + e.message) }
+        }
+    }
+
+    private fun play(samples: FloatArray, rate: Int) {
+        if (samples.isEmpty() || closed) return
+        val track = AudioTrack.Builder().setAudioAttributes(attrs)
+            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setBufferSizeInBytes(samples.size * 4).setTransferMode(AudioTrack.MODE_STATIC).build()
+        audio.requestAudioFocus(focus)
+        try {
+            track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
+            track.play()
+            var left = samples.size * 1000L / rate + 200
+            while (!closed && left > 0) { Thread.sleep(50); left -= 50 }
+        } finally {
+            track.release()
+            audio.abandonAudioFocusRequest(focus)
+        }
+    }
+
+    private fun copy(path: String, target: File) {
+        val children = app.assets.list(path) ?: emptyArray()
+        if (children.isEmpty()) {
+            app.assets.open(path).use { i -> target.outputStream().use { i.copyTo(it) } }
+        } else {
+            target.mkdirs()
+            children.forEach { copy("$path/$it", File(target, it)) }
+        }
+    }
+
+    fun close() {
+        closed = true
+        exec.execute { engine?.release() }
+        exec.shutdown()
+    }
+}
 '''
 F["app/src/main/java/ua/subs/MainActivity.kt"] = '''package ua.subs
 
@@ -65,7 +150,7 @@ import android.speech.tts.TextToSpeech
 import java.util.Locale
 
 class MainActivity : Activity() {
-    private var tts: TextToSpeech? = null
+    private var voice: Voice? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -88,29 +173,16 @@ class MainActivity : Activity() {
         button("▶  Почати", 0xFF1F8A5B.toInt()) { start() }
         button("■  Зупинити", 0xFFB23A48.toInt()) { stopService(Intent(this, CaptureService::class.java)) }
         button("🔊  Перевірити голос", 0xFF2D3640.toInt()) {
-            tts?.shutdown()
-            tts = TextToSpeech(this) { code ->
-                val t = tts
-                if (code != TextToSpeech.SUCCESS || t == null) status.text = "Синтезатор мовлення не запустився"
-                else if (t.setLanguage(Locale("uk", "UA")) < TextToSpeech.LANG_AVAILABLE)
-                    status.text = "Немає українського голосу. Відкрийте налаштування голосу."
-                else {
-                    status.text = "Зараз має прозвучати фраза. Движок: " + t.defaultEngine
-                    t.speak("Привіт! Озвучка працює.", TextToSpeech.QUEUE_FLUSH, null, "test")
-                }
-                Unit
-            }
-        }
-        button("⚙  Налаштування голосу", 0xFF2D3640.toInt()) {
-            try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
-            catch (e: Exception) { status.text = "Знайдіть «Синтез мовлення» в налаштуваннях телефону" }
-            Unit
+            val phrase = "Привіт! Український голос працює."
+            val v = voice ?: Voice(this) { m -> runOnUiThread { status.text = m } }
+            voice = v
+            v.speak(phrase)
         }
         box.addView(status)
         setContentView(box)
     }
 
-    override fun onDestroy() { tts?.shutdown(); super.onDestroy() }
+    override fun onDestroy() { voice?.close(); super.onDestroy() }
 
     private fun start() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -143,9 +215,6 @@ import android.media.*
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
-import java.util.Locale
 import java.io.File
 import org.json.JSONObject
 import org.vosk.Model
@@ -160,16 +229,7 @@ class CaptureService : Service() {
     private var view: TextView? = null
     private var projection: MediaProjection? = null
     private var record: AudioRecord? = null
-    private var tts: TextToSpeech? = null
-    private var utterance = 0
-    private var done = 0
-    private val speechAttrs = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_MEDIA)
-        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
-    // поки озвучуємо, Android робить відео тихішим
-    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-        .setAudioAttributes(speechAttrs).build()
-    @Volatile private var voiceReady = false
+    private var voice: Voice? = null
     @Volatile private var running = false
     private val translator = Translation.getClient(
         TranslatorOptions.Builder().setSourceLanguage(TranslateLanguage.ENGLISH)
@@ -187,21 +247,7 @@ class CaptureService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         running = true
         showOverlay()
-        tts = TextToSpeech(this) { status ->
-            val t = tts
-            if (status == TextToSpeech.SUCCESS && t != null &&
-                t.setLanguage(Locale("uk", "UA")) >= TextToSpeech.LANG_AVAILABLE) {
-                // ASSISTANT не захоплюється, тому апка не чує власний голос
-                t.setAudioAttributes(speechAttrs)
-                t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(id: String) {}
-                    override fun onDone(id: String) = release(id)
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(id: String) = release(id)
-                })
-                voiceReady = true
-            } else show("Немає українського голосу. Встановіть його в налаштуваннях синтезу мовлення.")
-        }
+        voice = Voice(this) { m -> if (m.startsWith("Помилка")) show(m) }
         projection = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(Activity.RESULT_OK, data)
         projection?.registerCallback(object : MediaProjection.Callback() {
@@ -212,13 +258,6 @@ class CaptureService : Service() {
             .addOnSuccessListener { if (running) capture() }
             .addOnFailureListener { show("Не вдалося завантажити модель: " + it.message) }
         return START_NOT_STICKY
-    }
-
-    private fun release(id: String) {
-        main.post {
-            done = id.drop(1).toIntOrNull() ?: done
-            if (id == "s$utterance") getSystemService(AudioManager::class.java).abandonAudioFocusRequest(focus)
-        }
     }
 
     private fun showOverlay() {
@@ -239,9 +278,6 @@ class CaptureService : Service() {
         val config = AudioPlaybackCaptureConfiguration.Builder(projection!!)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
-        tts?.defaultEngine?.let {
-            try { config.excludeUid(packageManager.getPackageUid(it, 0)) } catch (e: Exception) { }
-        }
         val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
         val r = AudioRecord.Builder().setAudioFormat(format).setBufferSizeInBytes(32000)
@@ -258,7 +294,7 @@ class CaptureService : Service() {
                 if (!ready.exists()) { copyAsset("model", dir); ready.createNewFile() }
                 model = Model(dir.absolutePath)
                 rec = Recognizer(model, 16000f)
-                show(if (voiceReady) "Готово. Увімкніть відео англійською." else "Готово, але без озвучки: перевірте голос в апці.")
+                show("Готово. Увімкніть відео англійською.")
                 val buf = ByteArray(3200)
                 var silent = 0
                 var last = ""
@@ -328,13 +364,7 @@ class CaptureService : Service() {
         translator.translate(text).addOnSuccessListener {
             lastUk = it
             show(it)
-            val t = tts
-            if (voiceReady && running && t != null) {
-                t.setSpeechRate(if (t.isSpeaking) 1.6f else 1.2f)
-                val queue = if (utterance - done >= 2) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                getSystemService(AudioManager::class.java).requestAudioFocus(focus)
-                t.speak(it, queue, null, "s${++utterance}")
-            }
+            if (running) voice?.speak(it)
         }
     }
 
@@ -346,8 +376,7 @@ class CaptureService : Service() {
         view?.let { getSystemService(WindowManager::class.java).removeView(it) }
         view = null
         translator.close()
-        tts?.shutdown()
-        getSystemService(AudioManager::class.java).abandonAudioFocusRequest(focus)
+        voice?.close()
     }
 }
 '''
@@ -366,3 +395,17 @@ with zipfile.ZipFile(io.BytesIO(data)) as z:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(z.read(item))
 print("Model ready")
+
+import tarfile
+libs = Path("app/libs"); libs.mkdir(parents=True, exist_ok=True)
+REL = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
+urllib.request.urlretrieve(f"{REL}/v1.12.14/sherpa-onnx-1.12.14.aar", libs / "sherpa-onnx.aar")
+VOICE = "vits-piper-uk_UA-lada-x_low"
+urllib.request.urlretrieve(f"{REL}/tts-models/{VOICE}.tar.bz2", "voice.tar.bz2")
+with tarfile.open("voice.tar.bz2") as t:
+    for m in t.getmembers():
+        if m.isfile():
+            target = Path("app/src/main/assets/voice") / m.name.split("/", 1)[1]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(t.extractfile(m).read())
+print("Voice ready")
