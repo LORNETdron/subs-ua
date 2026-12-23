@@ -35,7 +35,7 @@ F["app/src/main/AndroidManifest.xml"] = '''<manifest xmlns:android="http://schem
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <queries><intent><action android:name="android.speech.RecognitionService" /></intent>
         <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>
-    <application android:label="Субтитри UA">
+    <application android:label="Субтитри UA" android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -58,18 +58,59 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.TextView
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.speech.tts.TextToSpeech
+import java.util.Locale
 
 class MainActivity : Activity() {
+    private var tts: TextToSpeech? = null
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 500, 48, 48) }
-        box.addView(Button(this).apply { text = "Старт"; setOnClickListener { start() } })
-        box.addView(Button(this).apply {
-            text = "Стоп"
-            setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
-        })
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(64, 220, 64, 64)
+            setBackgroundColor(0xFF101418.toInt())
+        }
+        fun label(t: String, size: Float, color: Int) = TextView(this).apply {
+            text = t; textSize = size; setTextColor(color); setPadding(0, 0, 0, 32)
+        }
+        fun button(t: String, color: Int, action: () -> Unit) = Button(this).apply {
+            text = t; isAllCaps = false; textSize = 18f; setTextColor(Color.WHITE); stateListAnimator = null
+            background = GradientDrawable().apply { setColor(color); cornerRadius = 48f }
+            setOnClickListener { action() }
+            box.addView(this, LinearLayout.LayoutParams(-1, 170).apply { bottomMargin = 32 })
+        }
+        box.addView(label("Субтитри UA", 34f, Color.WHITE))
+        box.addView(label("Переклад англійських відео українською. Натисніть «Почати» й увімкніть відео.", 16f, 0xFFA8B3BD.toInt()))
+        val status = label("", 15f, 0xFFFFC857.toInt())
+        button("▶  Почати", 0xFF1F8A5B.toInt()) { start() }
+        button("■  Зупинити", 0xFFB23A48.toInt()) { stopService(Intent(this, CaptureService::class.java)) }
+        button("🔊  Перевірити голос", 0xFF2D3640.toInt()) {
+            tts?.shutdown()
+            tts = TextToSpeech(this) { code ->
+                val t = tts
+                if (code != TextToSpeech.SUCCESS || t == null) status.text = "Синтезатор мовлення не запустився"
+                else if (t.setLanguage(Locale("uk", "UA")) < TextToSpeech.LANG_AVAILABLE)
+                    status.text = "Немає українського голосу. Відкрийте налаштування голосу."
+                else {
+                    status.text = "Зараз має прозвучати фраза. Движок: " + t.defaultEngine
+                    t.speak("Привіт! Озвучка працює.", TextToSpeech.QUEUE_FLUSH, null, "test")
+                }
+                Unit
+            }
+        }
+        button("⚙  Налаштування голосу", 0xFF2D3640.toInt()) {
+            try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
+            catch (e: Exception) { status.text = "Знайдіть «Синтез мовлення» в налаштуваннях телефону" }
+            Unit
+        }
+        box.addView(status)
         setContentView(box)
     }
+
+    override fun onDestroy() { tts?.shutdown(); super.onDestroy() }
 
     private fun start() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -121,8 +162,9 @@ class CaptureService : Service() {
     private var record: AudioRecord? = null
     private var tts: TextToSpeech? = null
     private var utterance = 0
+    private var done = 0
     private val speechAttrs = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+        .setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
     // поки озвучуємо, Android робить відео тихішим
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
@@ -174,6 +216,7 @@ class CaptureService : Service() {
 
     private fun release(id: String) {
         main.post {
+            done = id.drop(1).toIntOrNull() ?: done
             if (id == "s$utterance") getSystemService(AudioManager::class.java).abandonAudioFocusRequest(focus)
         }
     }
@@ -195,11 +238,14 @@ class CaptureService : Service() {
     private fun capture() {
         val config = AudioPlaybackCaptureConfiguration.Builder(projection!!)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-            .addMatchingUsage(AudioAttributes.USAGE_GAME).build()
+            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+        tts?.defaultEngine?.let {
+            try { config.excludeUid(packageManager.getPackageUid(it, 0)) } catch (e: Exception) { }
+        }
         val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
         val r = AudioRecord.Builder().setAudioFormat(format).setBufferSizeInBytes(32000)
-            .setAudioPlaybackCaptureConfig(config).build()
+            .setAudioPlaybackCaptureConfig(config.build()).build()
         record = r
         r.startRecording()
         Thread {
@@ -212,26 +258,29 @@ class CaptureService : Service() {
                 if (!ready.exists()) { copyAsset("model", dir); ready.createNewFile() }
                 model = Model(dir.absolutePath)
                 rec = Recognizer(model, 16000f)
-                show("Готово. Увімкніть відео англійською зі звуком.")
+                show(if (voiceReady) "Готово. Увімкніть відео англійською." else "Готово, але без озвучки: перевірте голос в апці.")
                 val buf = ByteArray(3200)
                 var silent = 0
                 var last = ""
+                var changed = 0L
                 while (running) {
                     val n = r.read(buf, 0, buf.size)
                     if (n <= 0) continue
                     silent = if ((0 until n).all { buf[it] == 0.toByte() }) silent + 1 else 0
                     if (silent == 100) show("Звуку не чути: відео без звуку або застосунок забороняє захоплення.")
+                    val now = SystemClock.elapsedRealtime()
                     if (rec.acceptWaveForm(buf, n)) {
-                        translate(JSONObject(rec.result).optString("text"), true)
+                        finish(JSONObject(rec.result).optString("text"))
                         last = ""
                     } else {
                         val part = JSONObject(rec.partialResult).optString("partial")
-                        if (part.split(" ").size >= 10) {
-                            // не чекаємо паузи: озвучуємо фразу одразу
-                            translate(JSONObject(rec.finalResult).optString("text"), true)
+                        if (part != last) { last = part; changed = now; preview(part) }
+                        // коротка пауза або довга фраза: не чекаємо Vosk
+                        if (part.isNotBlank() && (now - changed > 700 || part.split(" ").size >= 9)) {
+                            finish(JSONObject(rec.finalResult).optString("text"))
                             rec.reset()
                             last = ""
-                        } else if (part.length > last.length + 12) { last = part; translate(part, false) }
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -254,14 +303,37 @@ class CaptureService : Service() {
         }
     }
 
-    private fun translate(text: String, speak: Boolean) {
-        if (running && text.trim().contains(" ")) translator.translate(text.takeLast(500)).addOnSuccessListener {
+    @Volatile private var lastUk = ""
+    @Volatile private var phrase = 0
+    private var busy = false
+    private var previewAt = 0L
+
+    // англійський текст видно одразу, переклад не частіше ніж раз на 0,8 с
+    private fun preview(text: String) {
+        if (!running || text.isBlank()) return
+        show(lastUk + "\n" + text)
+        val now = SystemClock.elapsedRealtime()
+        if (busy || now - previewAt < 800 || !text.contains(" ")) return
+        busy = true
+        previewAt = now
+        val started = phrase
+        translator.translate(text)
+            .addOnSuccessListener { if (started == phrase) show(it + "\n" + text) }
+            .addOnCompleteListener { busy = false }
+    }
+
+    private fun finish(text: String) {
+        if (!running || !text.trim().contains(" ")) return
+        phrase++
+        translator.translate(text).addOnSuccessListener {
+            lastUk = it
             show(it)
             val t = tts
-            if (speak && voiceReady && running && t != null) {
-                t.setSpeechRate(if (t.isSpeaking) 1.4f else 1.1f)
+            if (voiceReady && running && t != null) {
+                t.setSpeechRate(if (t.isSpeaking) 1.6f else 1.2f)
+                val queue = if (utterance - done >= 2) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
                 getSystemService(AudioManager::class.java).requestAudioFocus(focus)
-                t.speak(it, TextToSpeech.QUEUE_ADD, null, "s${++utterance}")
+                t.speak(it, queue, null, "s${++utterance}")
             }
         }
     }
