@@ -89,6 +89,7 @@ class MainActivity : Activity() {
 F["app/src/main/java/ua/subs/CaptureService.kt"] = '''package ua.subs
 
 import android.app.*
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
@@ -113,6 +114,16 @@ class CaptureService : Service() {
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var voiceReady = false
+    private var mode = 0
+    private var fails = 0
+    private val modes: List<Pair<ComponentName?, Boolean>> by lazy {
+        val list = mutableListOf<ComponentName?>()
+        if (SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) list.add(null)
+        list.addAll(packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
+            .map { ComponentName(it.serviceInfo.packageName, it.serviceInfo.name) }
+            .sortedByDescending { it.packageName.startsWith("com.google") })
+        list.flatMap { listOf(it to true, it to false) }
+    }
     private var readEnd: ParcelFileDescriptor? = null
     @Volatile private var out: ParcelFileDescriptor.AutoCloseOutputStream? = null
     @Volatile private var running = false
@@ -201,18 +212,33 @@ class CaptureService : Service() {
         val pipe = ParcelFileDescriptor.createPipe()
         readEnd = pipe[0]
         out = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
-        val rec = if (SpeechRecognizer.isOnDeviceRecognitionAvailable(this))
-            SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
-        else SpeechRecognizer.createSpeechRecognizer(this)
+        if (modes.isEmpty()) { show("На телефоні немає служби розпізнавання мови"); return }
+        val (service, segmented) = modes[mode % modes.size]
+        val rec = if (service == null) SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+        else SpeechRecognizer.createSpeechRecognizer(this, service)
         recognizer = rec
+        val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0])
+            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+        if (segmented) request.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
         rec.setRecognitionListener(object : RecognitionListener {
-            override fun onPartialResults(b: Bundle) = translate(b)
+            override fun onPartialResults(b: Bundle) { fails = 0; translate(b) }
             override fun onSegmentResults(b: Bundle) = translate(b, true)
             override fun onResults(b: Bundle) { translate(b, true); again() }
             override fun onEndOfSegmentedSession() = again()
             override fun onError(error: Int) {
-                if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
-                    show("Помилка розпізнавання: $error")
+                if (rec !== recognizer) return
+                if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    show("Помилка $error, спосіб ${mode % modes.size + 1} з ${modes.size}: " +
+                        (service?.packageName ?: "на пристрої"))
+                    if (error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) rec.triggerModelDownload(request)
+                    if (++fails >= 2) { fails = 0; mode++ }
+                }
                 again()
             }
             override fun onReadyForSpeech(p: Bundle?) {}
@@ -222,15 +248,7 @@ class CaptureService : Service() {
             override fun onEndOfSpeech() {}
             override fun onEvent(t: Int, p: Bundle?) {}
         })
-        rec.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
-            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0])
-            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
-            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
-            .putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE))
+        rec.startListening(request)
     }
 
     private fun again() { main.removeCallbacksAndMessages("again"); main.postDelayed({ listen() }, "again", 500) }
