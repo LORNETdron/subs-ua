@@ -17,11 +17,15 @@ F["app/build.gradle.kts"] = '''plugins {
 android {
     namespace = "ua.subs"
     compileSdk = 35
-    defaultConfig { applicationId = "ua.subs"; minSdk = 33; targetSdk = 35; versionCode = 1; versionName = "0.1" }
+    defaultConfig { applicationId = "ua.subs"; minSdk = 33; targetSdk = 35; versionCode = 1; versionName = "0.2"; ndk { abiFilters += "arm64-v8a" } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
-dependencies { implementation("com.google.mlkit:translate:17.0.3") }
+dependencies {
+    implementation("com.google.mlkit:translate:17.0.3")
+    implementation("com.alphacephei:vosk-android:0.3.47")
+    implementation("net.java.dev.jna:jna:5.13.0@aar")
+}
 '''
 F["app/src/main/AndroidManifest.xml"] = '''<manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -98,9 +102,12 @@ import android.media.*
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
-import android.speech.*
 import android.speech.tts.TextToSpeech
 import java.util.Locale
+import java.io.File
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
@@ -111,21 +118,8 @@ class CaptureService : Service() {
     private var view: TextView? = null
     private var projection: MediaProjection? = null
     private var record: AudioRecord? = null
-    private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
-    private var voiceReady = false
-    private var mode = 0
-    private var fails = 0
-    private val modes: List<Pair<ComponentName?, Boolean>> by lazy {
-        val list = mutableListOf<ComponentName?>()
-        if (SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) list.add(null)
-        list.addAll(packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
-            .map { ComponentName(it.serviceInfo.packageName, it.serviceInfo.name) }
-            .sortedByDescending { it.packageName.startsWith("com.google") })
-        list.flatMap { listOf(it to true, it to false) }
-    }
-    private var readEnd: ParcelFileDescriptor? = null
-    @Volatile private var out: ParcelFileDescriptor.AutoCloseOutputStream? = null
+    @Volatile private var voiceReady = false
     @Volatile private var running = false
     private val translator = Translation.getClient(
         TranslatorOptions.Builder().setSourceLanguage(TranslateLanguage.ENGLISH)
@@ -161,7 +155,7 @@ class CaptureService : Service() {
         }, main)
         show("Завантажую модель перекладу…")
         translator.downloadModelIfNeeded()
-            .addOnSuccessListener { if (running) { capture(); listen() } }
+            .addOnSuccessListener { if (running) capture() }
             .addOnFailureListener { show("Не вдалося завантажити модель: " + it.message) }
         return START_NOT_STICKY
     }
@@ -191,71 +185,54 @@ class CaptureService : Service() {
         record = r
         r.startRecording()
         Thread {
-            val buf = ByteArray(3200)
-            while (running) {
-                val n = r.read(buf, 0, buf.size)
-                if (n > 0) try { out?.write(buf, 0, n) } catch (e: Exception) { }
+            var model: Model? = null
+            var rec: Recognizer? = null
+            try {
+                show("Готую розпізнавання (перший запуск довший)…")
+                val dir = File(filesDir, "model")
+                val ready = File(filesDir, "model.ok")
+                if (!ready.exists()) { copyAsset("model", dir); ready.createNewFile() }
+                model = Model(dir.absolutePath)
+                rec = Recognizer(model, 16000f)
+                show("Готово. Увімкніть відео англійською зі звуком.")
+                val buf = ByteArray(3200)
+                var silent = 0
+                var last = ""
+                while (running) {
+                    val n = r.read(buf, 0, buf.size)
+                    if (n <= 0) continue
+                    silent = if ((0 until n).all { buf[it] == 0.toByte() }) silent + 1 else 0
+                    if (silent == 100) show("Звуку не чути: відео без звуку або застосунок забороняє захоплення.")
+                    if (rec.acceptWaveForm(buf, n)) {
+                        translate(JSONObject(rec.result).optString("text"), true)
+                        last = ""
+                    } else {
+                        val part = JSONObject(rec.partialResult).optString("partial")
+                        if (part.length > last.length + 12) { last = part; translate(part, false) }
+                    }
+                }
+            } catch (e: Exception) {
+                show("Помилка: " + e.message)
+            } finally {
+                rec?.close()
+                model?.close()
+                r.release()
             }
-            r.release()
         }.start()
     }
 
-    private fun closePipe() {
-        try { readEnd?.close() } catch (e: Exception) { }
-        try { out?.close() } catch (e: Exception) { }
+    private fun copyAsset(path: String, target: File) {
+        val children = assets.list(path) ?: emptyArray()
+        if (children.isEmpty()) {
+            assets.open(path).use { input -> target.outputStream().use { input.copyTo(it) } }
+        } else {
+            target.mkdirs()
+            children.forEach { copyAsset("$path/$it", File(target, it)) }
+        }
     }
 
-    private fun listen() {
-        if (!running) return
-        recognizer?.destroy()
-        closePipe()
-        val pipe = ParcelFileDescriptor.createPipe()
-        readEnd = pipe[0]
-        out = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
-        if (modes.isEmpty()) { show("На телефоні немає служби розпізнавання мови"); return }
-        val (service, segmented) = modes[mode % modes.size]
-        val rec = if (service == null) SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
-        else SpeechRecognizer.createSpeechRecognizer(this, service)
-        recognizer = rec
-        val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
-            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0])
-            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
-            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
-        if (segmented) request.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
-        rec.setRecognitionListener(object : RecognitionListener {
-            override fun onPartialResults(b: Bundle) { fails = 0; translate(b) }
-            override fun onSegmentResults(b: Bundle) = translate(b, true)
-            override fun onResults(b: Bundle) { translate(b, true); again() }
-            override fun onEndOfSegmentedSession() = again()
-            override fun onError(error: Int) {
-                if (rec !== recognizer) return
-                if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                    show("Помилка $error, спосіб ${mode % modes.size + 1} з ${modes.size}: " +
-                        (service?.packageName ?: "на пристрої"))
-                    if (error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) rec.triggerModelDownload(request)
-                    if (++fails >= 2) { fails = 0; mode++ }
-                }
-                again()
-            }
-            override fun onReadyForSpeech(p: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(v: Float) {}
-            override fun onBufferReceived(b: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onEvent(t: Int, p: Bundle?) {}
-        })
-        rec.startListening(request)
-    }
-
-    private fun again() { main.removeCallbacksAndMessages("again"); main.postDelayed({ listen() }, "again", 500) }
-
-    private fun translate(b: Bundle, speak: Boolean = false) {
-        val text = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
-        if (text.isNotBlank()) translator.translate(text.takeLast(500)).addOnSuccessListener {
+    private fun translate(text: String, speak: Boolean) {
+        if (running && text.isNotBlank()) translator.translate(text.takeLast(500)).addOnSuccessListener {
             show(it)
             val t = tts
             if (speak && voiceReady && running && t != null) {
@@ -268,8 +245,6 @@ class CaptureService : Service() {
     override fun onDestroy() {
         running = false
         main.removeCallbacksAndMessages(null)
-        recognizer?.destroy()
-        closePipe()
         try { record?.stop() } catch (e: Exception) { }
         projection?.stop()
         view?.let { getSystemService(WindowManager::class.java).removeView(it) }
@@ -281,3 +256,16 @@ class CaptureService : Service() {
 '''
 for name, body in F.items():
     p = Path(name); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(body, encoding="utf-8")
+
+import io, urllib.request, zipfile
+NAME = "vosk-model-small-en-us-0.15"
+data = urllib.request.urlopen(f"https://alphacephei.com/vosk/models/{NAME}.zip", timeout=300).read()
+assets = Path("app/src/main/assets/model")
+with zipfile.ZipFile(io.BytesIO(data)) as z:
+    for item in z.infolist():
+        if item.is_dir():
+            continue
+        target = assets / item.filename.split("/", 1)[1]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(z.read(item))
+print("Model ready")
