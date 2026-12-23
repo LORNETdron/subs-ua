@@ -311,14 +311,14 @@ class CaptureService : Service() {
     // англійський текст видно одразу, переклад не частіше ніж раз на 0,8 с
     private fun preview(text: String) {
         if (!running || text.isBlank()) return
-        show(lastUk + "\n" + text)
+        show(lastUk + "\\n" + text)
         val now = SystemClock.elapsedRealtime()
         if (busy || now - previewAt < 800 || !text.contains(" ")) return
         busy = true
         previewAt = now
         val started = phrase
         translator.translate(text)
-            .addOnSuccessListener { if (started == phrase) show(it + "\n" + text) }
+            .addOnSuccessListener { if (started == phrase) show(it + "\\n" + text) }
             .addOnCompleteListener { busy = false }
     }
 
