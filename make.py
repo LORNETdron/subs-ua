@@ -107,12 +107,13 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
         val id = latest.incrementAndGet()
         exec.execute {
             // якщо вже є дві новіші фрази, цю пропускаємо
-            if (closed || id <= stopAt || latest.get() - id >= 2) return@execute
+            val waits = app.getSharedPreferences("s", 0).getBoolean("pause", false)
+            if (closed || id <= stopAt || latest.get() - id >= (if (waits) 6 else 2)) return@execute
             try {
-                val low = text.lowercase().replace(0x2019.toChar(), 39.toChar())
+                val low = Numbers.apply(text).replace(0x2019.toChar(), 39.toChar())
                 val a = engine?.generate(stress?.apply(low) ?: low, app.getSharedPreferences("s", 0).getInt("voice", 0),
                     // відстаємо: говоримо трохи швидше
-                    app.getSharedPreferences("s", 0).getFloat("speed", 1.3f) + if (latest.get() > id) 0.25f else 0f)
+                    app.getSharedPreferences("s", 0).getFloat("speed", 1.3f) .let { if (latest.get() > id) minOf(it + 0.2f, 1.6f) else minOf(it, 1.6f) })
                     ?: return@execute
                 play(a.samples, a.sampleRate, id)
             } catch (e: Throwable) { onState("Помилка озвучки: " + e.message) }
@@ -216,7 +217,7 @@ class CaptionTracker {
         val new = fresh()
         val wait = now - changedAt
         val sentence = new.lastOrNull()?.let { it.endsWith(".") || it.endsWith("?") || it.endsWith("!") } == true
-        return if (new.size >= 16 || (sentence && wait >= 300) || wait >= 900) emit() else null
+        return if (new.size >= 16 || (sentence && wait >= 300) || wait >= 1500) emit() else null
     }
 }
 '''
@@ -359,6 +360,7 @@ class CaptionService : AccessibilityService() {
     private var bar: LinearLayout? = null
     private var paused = false
     private var seenAt = 0L
+    private var insideAt = 0L
     private var tracker = CaptionTracker()
     private var latest = ""
 
@@ -439,7 +441,8 @@ class CaptionService : AccessibilityService() {
         if (translator == null) return
         val root = rootInActiveWindow ?: return
         // поза YouTube смужку ховаємо
-        val inside = root.packageName == "com.google.android.youtube"
+        if (root.packageName == "com.google.android.youtube") insideAt = SystemClock.elapsedRealtime()
+        val inside = SystemClock.elapsedRealtime() - insideAt < 2500
         bar?.visibility = if (inside) View.VISIBLE else View.GONE
         if (!inside) { voice?.stop(); return }
         if (paused) return
@@ -547,6 +550,66 @@ class Translate(private val context: Context, private val offline: Translator) {
     fun close() { exec.shutdownNow() }
 }
 '''
+F["app/src/main/java/ua/subs/Numbers.kt"] = '''package ua.subs
+
+// Голос читає лише українські літери: цифри й латиницю переводимо в слова
+object Numbers {
+    private val ones = "нуль один два три чотири п'ять шість сім вісім дев'ять десять одинадцять дванадцять тринадцять чотирнадцять п'ятнадцять шістнадцять сімнадцять вісімнадцять дев'ятнадцять".split(" ")
+    private val tens = "- - двадцять тридцять сорок п'ятдесят шістдесят сімдесят вісімдесят дев'яносто".split(" ")
+    private val hundreds = "- сто двісті триста чотириста п'ятсот шістсот сімсот вісімсот дев'ятсот".split(" ")
+
+    private fun triple(n: Int, female: Boolean): List<String> {
+        val out = mutableListOf<String>()
+        if (n >= 100) out.add(hundreds[n / 100])
+        var r = n % 100
+        if (r >= 20) { out.add(tens[r / 10]); r %= 10 }
+        if (r > 0) out.add(if (female && r == 1) "одна" else if (female && r == 2) "дві" else ones[r])
+        return out
+    }
+
+    private fun form(n: Int, one: String, few: String, many: String) =
+        if (n % 100 in 11..14) many else if (n % 10 == 1) one else if (n % 10 in 2..4) few else many
+
+    fun words(value: Long): String {
+        if (value == 0L) return ones[0]
+        val out = mutableListOf<String>()
+        fun group(size: Long, female: Boolean, one: String, few: String, many: String) {
+            val n = (value / size % 1000).toInt()
+            if (n == 0) return
+            out.addAll(triple(n, female)); out.add(form(n, one, few, many))
+        }
+        group(1_000_000_000L, false, "мільярд", "мільярди", "мільярдів")
+        group(1_000_000L, false, "мільйон", "мільйони", "мільйонів")
+        group(1000L, true, "тисяча", "тисячі", "тисяч")
+        out.addAll(triple((value % 1000).toInt(), false))
+        return out.joinToString(" ")
+    }
+
+    private fun number(s: String): String {
+        val v = s.toLongOrNull()
+        return if (v != null && v < 1_000_000_000_000L) words(v)
+        else s.map { ones[it - '0'] }.joinToString(" ")
+    }
+
+    private val latin = listOf("sh" to "ш", "ch" to "ч", "th" to "т", "ph" to "ф", "oo" to "у", "ee" to "і",
+        "a" to "а", "b" to "б", "c" to "к", "d" to "д", "e" to "е", "f" to "ф", "g" to "г", "h" to "х",
+        "i" to "і", "j" to "дж", "k" to "к", "l" to "л", "m" to "м", "n" to "н", "o" to "о", "p" to "п",
+        "q" to "к", "r" to "р", "s" to "с", "t" to "т", "u" to "у", "v" to "в", "w" to "в", "x" to "кс",
+        "y" to "й", "z" to "з")
+
+    fun apply(text: String): String {
+        var t = text.lowercase()
+        // 1,000,000 або 10 000 -> 1000000
+        t = Regex("(?<=[0-9])[, \\u00a0](?=[0-9]{3}(?![0-9]))").replace(t, "")
+        t = Regex("[$] ?([0-9]+(?:[.,][0-9]+)?)").replace(t) { it.groupValues[1] + " доларів" }
+        t = t.replace("%", " відсотків")
+        t = Regex("([0-9]+)[.,]([0-9]+)").replace(t) { number(it.groupValues[1]) + " кома " + number(it.groupValues[2]) }
+        t = Regex("[0-9]+").replace(t) { " " + number(it.value) + " " }
+        t = Regex("[a-z]+").replace(t) { m -> latin.fold(m.value) { w, p -> w.replace(p.first, p.second) } }
+        return t.replace(Regex(" +"), " ").trim()
+    }
+}
+'''
 F["app/src/main/java/ua/subs/MainActivity.kt"] = '''package ua.subs
 
 import android.Manifest
@@ -604,7 +667,7 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         val prefs = getSharedPreferences("s", 0)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(56), dp(18), dp(32)) }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(24), dp(18), dp(24)) }
         label(root, "Субтитри UA", 32f, Color.WHITE)
         label(root, "Дивіться англійські відео українською", 15f, muted)
 
@@ -650,7 +713,7 @@ class MainActivity : Activity() {
         label(root, "Приватність: у режимі YouTube читаються лише субтитри. Звук і екран обробляються " +
             "на телефоні. З онлайн-перекладом англійський текст надсилається в Google.", 12f, muted, 20)
         setContentView(android.widget.ScrollView(this).apply {
-            setBackgroundColor(0xFF0D131C.toInt()); addView(root)
+            setBackgroundColor(0xFF0D131C.toInt()); fitsSystemWindows = true; addView(root)
         })
     }
 
