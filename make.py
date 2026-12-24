@@ -44,7 +44,7 @@ F["app/src/main/AndroidManifest.xml"] = '''<manifest xmlns:android="http://schem
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <service android:name=".Probe" android:exported="false"
+        <service android:name=".CaptionService" android:exported="false"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/probe" />
@@ -72,8 +72,9 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
     private val audio = app.getSystemService(AudioManager::class.java)
     private val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
-    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-        .setAudioAttributes(attrs).build()
+    private fun request() = AudioFocusRequest.Builder(
+        if (app.getSharedPreferences("s", 0).getBoolean("pause", false)) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+        else AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK).setAudioAttributes(attrs).build()
 
     init {
         exec.execute {
@@ -108,6 +109,13 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
             .setBufferSizeInBytes(samples.size * 4).setTransferMode(AudioTrack.MODE_STATIC).build()
+        // вирівнюємо й підсилюємо голос
+        val peak = samples.maxOf { kotlin.math.abs(it) }
+        if (peak > 0f) for (i in samples.indices) samples[i] = samples[i] * 0.98f / peak
+        val boost = try {
+            android.media.audiofx.LoudnessEnhancer(track.audioSessionId).apply { setTargetGain(900); enabled = true }
+        } catch (e: Exception) { null }
+        val focus = request()
         audio.requestAudioFocus(focus)
         try {
             track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
@@ -115,6 +123,7 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
             var left = samples.size * 1000L / rate + 200
             while (!closed && left > 0) { Thread.sleep(50); left -= 50 }
         } finally {
+            boost?.release()
             track.release()
             audio.abandonAudioFocusRequest(focus)
         }
@@ -184,7 +193,7 @@ class CaptionTracker {
         val new = fresh()
         val wait = now - changedAt
         val sentence = new.lastOrNull()?.let { it.endsWith(".") || it.endsWith("?") || it.endsWith("!") } == true
-        return if (new.size >= 8 || (sentence && wait >= 300) || wait >= 900) emit() else null
+        return if (new.size >= 16 || (sentence && wait >= 300) || wait >= 900) emit() else null
     }
 }
 '''
@@ -262,12 +271,22 @@ class ScreenReader(private val context: Context, private val projection: MediaPr
                 val controls = lines.any { Regex("[0-9]+:[0-9][0-9]").containsMatchIn(it.text) }
                 val text = if (controls) "" else lines.filter {
                     val r = it.boundingBox
-                    r != null && Math.abs(r.centerX() - width / 2) < width / 5 && it.text.contains(" ") &&
+                    r != null && onDark(crop, r) && Math.abs(r.centerX() - width / 2) < width / 5 && it.text.contains(" ") &&
                         it.text.count { c -> c.isLetter() || c == ' ' } > it.text.length * 8 / 10
                 }.joinToString(" ") { it.text }
                 feed(text)
             }
             .addOnCompleteListener { busy = false }
+    }
+
+    private fun onDark(b: Bitmap, r: android.graphics.Rect): Boolean {
+        fun dark(x: Int, y: Int): Boolean {
+            val c = b.getPixel(x.coerceIn(0, b.width - 1), y.coerceIn(0, b.height - 1))
+            return (android.graphics.Color.red(c) * 3 + android.graphics.Color.green(c) * 6 +
+                android.graphics.Color.blue(c)) / 10 < 90
+        }
+        return listOf(dark(r.left - 6, r.centerY()), dark(r.right + 6, r.centerY()),
+            dark(r.left - 6, r.bottom), dark(r.right + 6, r.bottom)).count { it } >= 3
     }
 
     private fun feed(text: String) {
@@ -290,40 +309,102 @@ F["app/src/main/res/xml/probe.xml"] = '''<accessibility-service xmlns:android="h
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
     android:canRetrieveWindowContent="true"
-    android:notificationTimeout="300" />
+    android:notificationTimeout="100" />
 '''
-F["app/src/main/java/ua/subs/Probe.kt"] = '''package ua.subs
+F["app/src/main/java/ua/subs/CaptionService.kt"] = '''package ua.subs
 
 import android.accessibilityservice.AccessibilityService
-import android.graphics.Rect
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.os.*
+import android.view.Gravity
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.TextView
+import com.google.mlkit.nl.translate.*
 
-// Діагностика: які тексти YouTube віддає службі доступності.
-// Зберігається лише в пам'яті, нікуди не надсилається.
-class Probe : AccessibilityService() {
-    companion object { val seen = LinkedHashSet<String>() }
+// Бере субтитри прямо з YouTube і лише їх
+class CaptionService : AccessibilityService() {
+    companion object { var instance: CaptionService? = null }
+    private val main = Handler(Looper.getMainLooper())
+    private var translator: Translator? = null
+    private var voice: Voice? = null
+    private var view: TextView? = null
+    private var tracker = CaptionTracker()
+    private var latest = ""
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        walk(rootInActiveWindow ?: return, 0)
-        while (seen.size > 150) seen.remove(seen.first())
-    }
-
-    private fun walk(n: AccessibilityNodeInfo, depth: Int) {
-        if (depth > 40) return
-        val text = (n.text ?: n.contentDescription)?.toString()
-        if (!text.isNullOrBlank() && n.isVisibleToUser) {
-            val r = Rect()
-            n.getBoundsInScreen(r)
-            val id = n.viewIdResourceName?.substringAfter('/') ?: "-"
-            val line = id + " | y=" + r.top + " | " + text.take(100)
-            seen.remove(line)
-            seen.add(line)
+    private val tick = object : Runnable {
+        override fun run() {
+            feed()
+            main.postDelayed(this, 200)
         }
-        for (i in 0 until n.childCount) walk(n.getChild(i) ?: continue, depth + 1)
     }
 
+    override fun onServiceConnected() { instance = this }
+
+    fun begin() {
+        end()
+        tracker = CaptionTracker()
+        val t = Translation.getClient(TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.ENGLISH)
+            .setTargetLanguage(TranslateLanguage.UKRAINIAN).build())
+        translator = t
+        voice = Voice(this) { m -> if (m.startsWith("Помилка")) main.post { view?.text = m } }
+        val v = TextView(this).apply {
+            setTextColor(Color.WHITE); setBackgroundColor(0xCC000000.toInt())
+            textSize = 17f; maxLines = 3; setPadding(24, 12, 24, 12)
+            text = "Завантажую переклад…"
+        }
+        view = v
+        getSystemService(WindowManager::class.java).addView(v, place())
+        t.downloadModelIfNeeded()
+            .addOnSuccessListener { if (translator === t) { v.text = "Увімкніть на YouTube англійські CC"; main.post(tick) } }
+            .addOnFailureListener { v.text = "Не вдалося завантажити переклад: " + it.message }
+    }
+
+    fun end() {
+        main.removeCallbacks(tick)
+        view?.let { getSystemService(WindowManager::class.java).removeView(it) }
+        view = null
+        voice?.close(); voice = null
+        translator?.close(); translator = null
+    }
+
+    private fun place(): WindowManager.LayoutParams {
+        val p = WindowManager.LayoutParams(-1, -2, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT)
+        val wide = resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        p.gravity = if (wide) Gravity.TOP else Gravity.BOTTOM
+        p.y = if (wide) 0 else 200
+        return p
+    }
+
+    override fun onConfigurationChanged(c: android.content.res.Configuration) {
+        super.onConfigurationChanged(c)
+        view?.let { getSystemService(WindowManager::class.java).updateViewLayout(it, place()) }
+    }
+
+    private fun feed() {
+        if (translator == null) return
+        val nodes = rootInActiveWindow?.findAccessibilityNodeInfosByViewId(
+            "com.google.android.youtube:id/subtitle_window_identifier") ?: emptyList()
+        val rect = android.graphics.Rect()
+        val text = nodes.sortedBy { it.getBoundsInScreen(rect); rect.top }
+            .joinToString(" ") { (it.text ?: it.contentDescription ?: "").toString() }
+            .filter { it != Char(0x200B) }.trim()
+        latest = text
+        val phrase = tracker.update(latest, SystemClock.elapsedRealtime()) ?: return
+        val t = translator ?: return
+        t.translate(phrase).addOnSuccessListener {
+            if (translator === t) { view?.text = it; voice?.speak(it) }
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) { if (view != null) feed() }
     override fun onInterrupt() {}
+    override fun onDestroy() { end(); instance = null; super.onDestroy() }
 }
 '''
 F["app/src/main/java/ua/subs/MainActivity.kt"] = '''package ua.subs
@@ -366,9 +447,23 @@ class MainActivity : Activity() {
         box.addView(label("Субтитри UA", 34f, Color.WHITE))
         box.addView(label("Переклад англійських відео українською. Увімкніть на відео англійські субтитри.", 16f, 0xFFA8B3BD.toInt()))
         val status = label("", 15f, 0xFFFFC857.toInt())
-        button("▶  Читати субтитри", 0xFF1F8A5B.toInt()) { ocr = true; start() }
-        button("🎧  Слухати звук (без субтитрів)", 0xFF2D5D8A.toInt()) { ocr = false; start() }
-        button("■  Зупинити", 0xFFB23A48.toInt()) { stopService(Intent(this, CaptureService::class.java)) }
+        button("⭐  Субтитри YouTube (найкраще)", 0xFFC0392B.toInt()) {
+            val service = CaptionService.instance
+            if (service == null) {
+                status.text = "Увімкніть «Субтитри UA» у спеціальних можливостях і натисніть ще раз"
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } else {
+                stopService(Intent(this, CaptureService::class.java))
+                service.begin()
+                moveTaskToBack(true)
+            }
+        }
+        button("▶  Читати субтитри", 0xFF1F8A5B.toInt()) { CaptionService.instance?.end(); ocr = true; start() }
+        button("🎧  Слухати звук (без субтитрів)", 0xFF2D5D8A.toInt()) { CaptionService.instance?.end(); ocr = false; start() }
+        button("■  Зупинити", 0xFFB23A48.toInt()) {
+            CaptionService.instance?.end()
+            stopService(Intent(this, CaptureService::class.java))
+        }
         val names = listOf("Лада (жіночий)", "Микита (чоловічий)", "Тетяна (жіночий)")
         val prefs = getSharedPreferences("s", 0)
         lateinit var pick: Button
@@ -380,24 +475,17 @@ class MainActivity : Activity() {
             voice = v
             v.speak("Привіт! Це мій голос.")
         }
+        fun pauseText() = if (prefs.getBoolean("pause", false)) "Під час озвучки: пауза відео" else "Під час озвучки: тихіше відео"
+        lateinit var mode: Button
+        mode = button(pauseText(), 0xFF5A4A8A.toInt()) {
+            prefs.edit().putBoolean("pause", !prefs.getBoolean("pause", false)).apply()
+            mode.text = pauseText()
+        }
         button("🔊  Перевірити голос", 0xFF2D3640.toInt()) {
             val phrase = "Привіт! Український голос працює."
             val v = voice ?: Voice(this) { m -> runOnUiThread { status.text = m } }
             voice = v
             v.speak(phrase)
-        }
-        box.addView(label("Тест субтитрів YouTube", 18f, Color.WHITE))
-        button("1. Увімкнути службу доступності", 0xFF2D3640.toInt()) {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }
-        button("2. Скопіювати звіт", 0xFF2D3640.toInt()) {
-            val report = Probe.seen.joinToString("\\n")
-            if (report.isEmpty()) status.text = "Звіт порожній: увімкніть службу й відкрийте відео з CC"
-            else {
-                getSystemService(android.content.ClipboardManager::class.java)
-                    .setPrimaryClip(android.content.ClipData.newPlainText("report", report))
-                status.text = "Скопійовано рядків: " + Probe.seen.size
-            }
         }
         box.addView(status)
         setContentView(android.widget.ScrollView(this).apply {
@@ -555,7 +643,7 @@ class CaptureService : Service() {
                         val part = JSONObject(rec.partialResult).optString("partial")
                         if (part != last) { last = part; changed = now; preview(part) }
                         // коротка пауза або довга фраза: не чекаємо Vosk
-                        if (part.isNotBlank() && (now - changed > 700 || part.split(" ").size >= 9)) {
+                        if (part.isNotBlank() && (now - changed > 1100 || part.split(" ").size >= 16)) {
                             finish(JSONObject(rec.finalResult).optString("text"))
                             rec.reset()
                             last = ""
