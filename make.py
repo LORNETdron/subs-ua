@@ -67,8 +67,13 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
     private val app = context.applicationContext
     private val exec = Executors.newSingleThreadExecutor()
     private val latest = AtomicInteger()
+    @Volatile private var stopAt = 0
+
+    fun stop() { stopAt = latest.get() }
     @Volatile private var closed = false
     private var engine: OfflineTts? = null
+    private var stress: Stress? = null
+    private var held: AudioFocusRequest? = null
     private val audio = app.getSystemService(AudioManager::class.java)
     private val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
@@ -84,7 +89,14 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
                 if (!ok.exists()) { copy("voice", dir); ok.createNewFile() }
                 val vits = OfflineTtsVitsModelConfig(model = File(dir, "uk_UA-ukrainian_tts-medium.onnx").path,
                     tokens = File(dir, "tokens.txt").path, dataDir = File(dir, "espeak-ng-data").path)
-                engine = OfflineTts(config = OfflineTtsConfig(model = OfflineTtsModelConfig(vits = vits, numThreads = 2)))
+                engine = OfflineTts(config = OfflineTtsConfig(model = OfflineTtsModelConfig(vits = vits, numThreads = 4)))
+                val dict = File(app.filesDir, "stress.txt")
+                if (!dict.exists()) {
+                    val part = File(app.filesDir, "stress.part")
+                    copy("stress.txt", part)
+                    part.renameTo(dict)
+                }
+                stress = Stress(dict)
                 onState("Український голос готовий")
             } catch (e: Throwable) { onState("Помилка голосу: " + e.message) }
         }
@@ -95,16 +107,24 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
         val id = latest.incrementAndGet()
         exec.execute {
             // якщо вже є дві новіші фрази, цю пропускаємо
-            if (closed || latest.get() - id >= 2) return@execute
+            if (closed || id <= stopAt || latest.get() - id >= 2) return@execute
             try {
-                val a = engine?.generate(text.lowercase(), app.getSharedPreferences("s", 0).getInt("voice", 0), if (latest.get() > id) 1.5f else 1.2f) ?: return@execute
-                play(a.samples, a.sampleRate)
+                val low = text.lowercase().replace(0x2019.toChar(), 39.toChar())
+                val a = engine?.generate(stress?.apply(low) ?: low, app.getSharedPreferences("s", 0).getInt("voice", 0),
+                    // відстаємо: говоримо трохи швидше
+                    app.getSharedPreferences("s", 0).getFloat("speed", 1.3f) + if (latest.get() > id) 0.25f else 0f)
+                    ?: return@execute
+                play(a.samples, a.sampleRate, id)
             } catch (e: Throwable) { onState("Помилка озвучки: " + e.message) }
         }
     }
 
-    private fun play(samples: FloatArray, rate: Int) {
-        if (samples.isEmpty() || closed) return
+    private fun play(speech: FloatArray, rate: Int, id: Int) {
+        if (speech.isEmpty() || closed) return
+        // тиша на початку й у кінці, щоб Bluetooth не з'їдав склади
+        val lead = rate / 5
+        val samples = FloatArray(lead + speech.size + rate / 3)
+        speech.copyInto(samples, lead)
         val track = AudioTrack.Builder().setAudioAttributes(attrs)
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
@@ -115,17 +135,17 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
         val boost = try {
             android.media.audiofx.LoudnessEnhancer(track.audioSessionId).apply { setTargetGain(900); enabled = true }
         } catch (e: Exception) { null }
-        val focus = request()
-        audio.requestAudioFocus(focus)
+        if (held == null) held = request().also { audio.requestAudioFocus(it) }
         try {
             track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
             track.play()
-            var left = samples.size * 1000L / rate + 200
-            while (!closed && left > 0) { Thread.sleep(50); left -= 50 }
+            var left = samples.size * 1000L / rate + 1500
+            // чекаємо, доки справді відтвориться все
+            while (!closed && id > stopAt && left > 0 && track.playbackHeadPosition < samples.size) { Thread.sleep(30); left -= 30 }
         } finally {
             boost?.release()
             track.release()
-            audio.abandonAudioFocusRequest(focus)
+            if (closed || id <= stopAt || latest.get() == id) held?.let { audio.abandonAudioFocusRequest(it); held = null }
         }
     }
 
@@ -141,7 +161,10 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
 
     fun close() {
         closed = true
-        exec.execute { engine?.release() }
+        exec.execute {
+            held?.let { audio.abandonAudioFocusRequest(it) }
+            engine?.release()
+        }
         exec.shutdown()
     }
 }
@@ -321,6 +344,8 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
+import android.widget.LinearLayout
+import android.view.View
 import com.google.mlkit.nl.translate.*
 
 // Бере субтитри прямо з YouTube і лише їх
@@ -328,8 +353,12 @@ class CaptionService : AccessibilityService() {
     companion object { var instance: CaptionService? = null }
     private val main = Handler(Looper.getMainLooper())
     private var translator: Translator? = null
+    private var online: Translate? = null
     private var voice: Voice? = null
     private var view: TextView? = null
+    private var bar: LinearLayout? = null
+    private var paused = false
+    private var seenAt = 0L
     private var tracker = CaptionTracker()
     private var latest = ""
 
@@ -349,6 +378,7 @@ class CaptionService : AccessibilityService() {
             .setSourceLanguage(TranslateLanguage.ENGLISH)
             .setTargetLanguage(TranslateLanguage.UKRAINIAN).build())
         translator = t
+        online = Translate(this, t)
         voice = Voice(this) { m -> if (m.startsWith("Помилка")) main.post { view?.text = m } }
         val v = TextView(this).apply {
             setTextColor(Color.WHITE); setBackgroundColor(0xCC000000.toInt())
@@ -356,7 +386,24 @@ class CaptionService : AccessibilityService() {
             text = "Завантажую переклад…"
         }
         view = v
-        getSystemService(WindowManager::class.java).addView(v, place())
+        paused = false
+        seenAt = SystemClock.elapsedRealtime()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(0xCC000000.toInt()) }
+        fun key(label: String, action: (TextView) -> Unit) = TextView(this).apply {
+            text = label; textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            setOnClickListener { action(this) }
+        }
+        v.setBackgroundColor(0)
+        box.addView(v, LinearLayout.LayoutParams(0, -2, 1f))
+        box.addView(key("⏸") { b ->
+            paused = !paused
+            b.text = if (paused) "▶" else "⏸"
+            if (paused) { voice?.stop(); view?.text = "Переклад на паузі" }
+            else { tracker = CaptionTracker(); view?.text = "Перекладаю…" }
+        }, LinearLayout.LayoutParams(130, -1))
+        box.addView(key("✕") { end() }, LinearLayout.LayoutParams(130, -1))
+        bar = box
+        getSystemService(WindowManager::class.java).addView(box, place())
         t.downloadModelIfNeeded()
             .addOnSuccessListener { if (translator === t) { v.text = "Увімкніть на YouTube англійські CC"; main.post(tick) } }
             .addOnFailureListener { v.text = "Не вдалося завантажити переклад: " + it.message }
@@ -364,15 +411,17 @@ class CaptionService : AccessibilityService() {
 
     fun end() {
         main.removeCallbacks(tick)
-        view?.let { getSystemService(WindowManager::class.java).removeView(it) }
+        bar?.let { getSystemService(WindowManager::class.java).removeView(it) }
+        bar = null
         view = null
         voice?.close(); voice = null
+        online?.close(); online = null
         translator?.close(); translator = null
     }
 
     private fun place(): WindowManager.LayoutParams {
         val p = WindowManager.LayoutParams(-1, -2, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT)
         val wide = resources.configuration.orientation ==
             android.content.res.Configuration.ORIENTATION_LANDSCAPE
@@ -383,21 +432,30 @@ class CaptionService : AccessibilityService() {
 
     override fun onConfigurationChanged(c: android.content.res.Configuration) {
         super.onConfigurationChanged(c)
-        view?.let { getSystemService(WindowManager::class.java).updateViewLayout(it, place()) }
+        bar?.let { getSystemService(WindowManager::class.java).updateViewLayout(it, place()) }
     }
 
     private fun feed() {
         if (translator == null) return
-        val nodes = rootInActiveWindow?.findAccessibilityNodeInfosByViewId(
+        val root = rootInActiveWindow ?: return
+        // поза YouTube смужку ховаємо
+        val inside = root.packageName == "com.google.android.youtube"
+        bar?.visibility = if (inside) View.VISIBLE else View.GONE
+        if (!inside) { voice?.stop(); return }
+        if (paused) return
+        val nodes = root.findAccessibilityNodeInfosByViewId(
             "com.google.android.youtube:id/subtitle_window_identifier") ?: emptyList()
         val rect = android.graphics.Rect()
         val text = nodes.sortedBy { it.getBoundsInScreen(rect); rect.top }
             .joinToString(" ") { (it.text ?: it.contentDescription ?: "").toString() }
             .filter { it != Char(0x200B) }.trim()
         latest = text
+        val now = SystemClock.elapsedRealtime()
+        if (text.isNotEmpty()) seenAt = now
+        else if (now - seenAt > 15000) view?.text = "Не бачу субтитрів: увімкніть англійські CC"
         val phrase = tracker.update(latest, SystemClock.elapsedRealtime()) ?: return
         val t = translator ?: return
-        t.translate(phrase).addOnSuccessListener {
+        online?.run(phrase) {
             if (translator === t) { view?.text = it; voice?.speak(it) }
         }
     }
@@ -405,6 +463,88 @@ class CaptionService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) { if (view != null) feed() }
     override fun onInterrupt() {}
     override fun onDestroy() { end(); instance = null; super.onDestroy() }
+}
+'''
+F["app/src/main/java/ua/subs/Stress.kt"] = '''package ua.subs
+
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
+
+// Ставить наголоси за відсортованим словником "слово<TAB>позиції"
+class Stress(file: File) {
+    private val map = RandomAccessFile(file, "r").use { it.channel.map(FileChannel.MapMode.READ_ONLY, 0, it.length()) }
+
+    private fun lineAt(start: Int): String {
+        var end = start
+        while (end < map.limit() && map.get(end) != 10.toByte()) end++
+        val bytes = ByteArray(end - start)
+        for (i in bytes.indices) bytes[i] = map.get(start + i)
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    private fun find(word: String): List<Int>? {
+        var low = 0
+        var high = map.limit()
+        while (low < high) {
+            var start = (low + high) / 2
+            while (start > 0 && map.get(start - 1) != 10.toByte()) start--
+            val line = lineAt(start)
+            val key = line.substringBefore(9.toChar())
+            val order = key.compareTo(word)
+            if (order == 0) return line.substringAfter(9.toChar()).split(",").map { it.toInt() }
+            if (order < 0) low = start + line.toByteArray().size + 1 else high = start
+        }
+        return null
+    }
+
+    fun apply(text: String): String = Regex("[а-щьюяєіїґ']+").replace(text) { m ->
+        val positions = find(m.value) ?: return@replace m.value
+        val out = StringBuilder(m.value)
+        positions.sortedDescending().forEach { if (it <= out.length) out.insert(it, 0x301.toChar()) }
+        out.toString()
+    }
+}
+'''
+F["app/src/main/java/ua/subs/Translate.kt"] = '''package ua.subs
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import com.google.mlkit.nl.translate.Translator
+import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.concurrent.Executors
+
+// Онлайн-переклад, якщо його ввімкнено; інакше та при помилці на телефоні
+class Translate(private val context: Context, private val offline: Translator) {
+    private val exec = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+
+    fun run(text: String, done: (String) -> Unit) {
+        if (exec.isShutdown) return
+        exec.execute {
+            val online = if (context.getSharedPreferences("s", 0).getBoolean("online", false)) fetch(text) else null
+            main.post {
+                if (exec.isShutdown) return@post
+                if (online != null) done(online)
+                else offline.translate(text).addOnSuccessListener { done(it) }
+            }
+        }
+    }
+
+    private fun fetch(text: String): String? = try {
+        val c = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=uk&dt=t&q=" +
+            URLEncoder.encode(text, "UTF-8")).openConnection() as HttpURLConnection
+        c.connectTimeout = 2500
+        c.readTimeout = 2500
+        val parts = JSONArray(c.inputStream.bufferedReader().use { it.readText() }).getJSONArray(0)
+        (0 until parts.length()).joinToString("") { parts.getJSONArray(it).getString(0) }.ifBlank { null }
+    } catch (e: Exception) { null }
+
+    fun close() { exec.shutdownNow() }
 }
 '''
 F["app/src/main/java/ua/subs/MainActivity.kt"] = '''package ua.subs
@@ -429,25 +569,47 @@ class MainActivity : Activity() {
     private var voice: Voice? = null
     private var ocr = true
 
+    private lateinit var status: TextView
+    private val muted = 0xFF9AA7B8.toInt()
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun shape(color: Int, radius: Int) =
+        GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+
+    private fun label(box: LinearLayout, t: String, size: Float, color: Int, top: Int = 0) =
+        TextView(this).also {
+            it.text = t; it.textSize = size; it.setTextColor(color); it.setPadding(dp(4), dp(top), dp(4), dp(8))
+            box.addView(it)
+        }
+
+    private fun button(box: LinearLayout, t: String, color: Int, high: Int, action: (Button) -> Unit) =
+        Button(this).also { b ->
+            b.text = t; b.isAllCaps = false; b.textSize = if (high > 56) 19f else 15f
+            b.setTextColor(Color.WHITE); b.stateListAnimator = null; b.background = shape(color, 18)
+            b.setOnClickListener { action(b) }
+            box.addView(b, LinearLayout.LayoutParams(-1, dp(high)).apply { bottomMargin = dp(8) })
+        }
+
+    private fun card(root: LinearLayout, title: String): LinearLayout {
+        label(root, title.uppercase(), 12f, muted, 20)
+        return LinearLayout(this).also {
+            it.orientation = LinearLayout.VERTICAL; it.background = shape(0xFF18212E.toInt(), 24)
+            it.setPadding(dp(12), dp(12), dp(12), dp(4))
+            root.addView(it)
+        }
+    }
+
+    private fun speaker() = voice ?: Voice(this) { m -> runOnUiThread { status.text = m } }.also { voice = it }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(64, 220, 64, 64)
-            setBackgroundColor(0xFF101418.toInt())
-        }
-        fun label(t: String, size: Float, color: Int) = TextView(this).apply {
-            text = t; textSize = size; setTextColor(color); setPadding(0, 0, 0, 32)
-        }
-        fun button(t: String, color: Int, action: () -> Unit) = Button(this).apply {
-            text = t; isAllCaps = false; textSize = 18f; setTextColor(Color.WHITE); stateListAnimator = null
-            background = GradientDrawable().apply { setColor(color); cornerRadius = 48f }
-            setOnClickListener { action() }
-            box.addView(this, LinearLayout.LayoutParams(-1, 160).apply { bottomMargin = 24 })
-        }
-        box.addView(label("Субтитри UA", 34f, Color.WHITE))
-        box.addView(label("Переклад англійських відео українською. Увімкніть на відео англійські субтитри.", 16f, 0xFFA8B3BD.toInt()))
-        val status = label("", 15f, 0xFFFFC857.toInt())
-        button("⭐  Субтитри YouTube (найкраще)", 0xFFC0392B.toInt()) {
+        val prefs = getSharedPreferences("s", 0)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(56), dp(18), dp(32)) }
+        label(root, "Субтитри UA", 32f, Color.WHITE)
+        label(root, "Дивіться англійські відео українською", 15f, muted)
+
+        val main = card(root, "YouTube")
+        button(main, "▶  Почати переклад", 0xFF2F6BFF.toInt(), 68) {
             val service = CaptionService.instance
             if (service == null) {
                 status.text = "Увімкніть «Субтитри UA» у спеціальних можливостях і натисніть ще раз"
@@ -458,38 +620,37 @@ class MainActivity : Activity() {
                 moveTaskToBack(true)
             }
         }
-        button("▶  Читати субтитри", 0xFF1F8A5B.toInt()) { CaptionService.instance?.end(); ocr = true; start() }
-        button("🎧  Слухати звук (без субтитрів)", 0xFF2D5D8A.toInt()) { CaptionService.instance?.end(); ocr = false; start() }
-        button("■  Зупинити", 0xFFB23A48.toInt()) {
+        button(main, "■  Зупинити", 0xFF3A2430.toInt(), 52) {
             CaptionService.instance?.end()
             stopService(Intent(this, CaptureService::class.java))
         }
-        val names = listOf("Лада (жіночий)", "Микита (чоловічий)", "Тетяна (жіночий)")
-        val prefs = getSharedPreferences("s", 0)
-        lateinit var pick: Button
-        pick = button("Голос: " + names[prefs.getInt("voice", 0)], 0xFF5A4A8A.toInt()) {
-            val next = (prefs.getInt("voice", 0) + 1) % names.size
-            prefs.edit().putInt("voice", next).apply()
-            pick.text = "Голос: " + names[next]
-            val v = voice ?: Voice(this) { m -> runOnUiThread { status.text = m } }
-            voice = v
-            v.speak("Привіт! Це мій голос.")
+        status = label(main, "Увімкніть на відео англійські CC", 13f, 0xFFFFC857.toInt())
+
+        val set = card(root, "Налаштування")
+        fun row(text: () -> String, change: (Button) -> Unit) =
+            button(set, text(), 0xFF243042.toInt(), 52) { b -> change(b); b.text = text() }
+        fun flip(key: String) = prefs.edit().putBoolean(key, !prefs.getBoolean(key, false)).apply()
+        val names = listOf("Лада", "Микита", "Тетяна")
+        row({ "🎙  Голос: " + names[prefs.getInt("voice", 0)] }) {
+            prefs.edit().putInt("voice", (prefs.getInt("voice", 0) + 1) % names.size).apply()
+            speaker().speak("Привіт! Це мій голос.")
         }
-        fun pauseText() = if (prefs.getBoolean("pause", false)) "Під час озвучки: пауза відео" else "Під час озвучки: тихіше відео"
-        lateinit var mode: Button
-        mode = button(pauseText(), 0xFF5A4A8A.toInt()) {
-            prefs.edit().putBoolean("pause", !prefs.getBoolean("pause", false)).apply()
-            mode.text = pauseText()
+        row({ "⚡  Швидкість: " + prefs.getFloat("speed", 1.3f) }) {
+            val now = prefs.getFloat("speed", 1.3f)
+            prefs.edit().putFloat("speed", if (now < 1.2f) 1.3f else if (now < 1.4f) 1.5f else if (now < 1.6f) 1.7f else 1.1f).apply()
         }
-        button("🔊  Перевірити голос", 0xFF2D3640.toInt()) {
-            val phrase = "Привіт! Український голос працює."
-            val v = voice ?: Voice(this) { m -> runOnUiThread { status.text = m } }
-            voice = v
-            v.speak(phrase)
-        }
-        box.addView(status)
+        row({ if (prefs.getBoolean("pause", false)) "⏯  Озвучка: пауза відео" else "🔉  Озвучка: тихіше відео" }) { flip("pause") }
+        row({ if (prefs.getBoolean("online", false)) "🌐  Переклад: онлайн (точніший)" else "📱  Переклад: на телефоні" }) { flip("online") }
+        button(set, "🔊  Перевірити голос", 0xFF243042.toInt(), 52) { speaker().speak("Привіт! Український голос працює.") }
+
+        val other = card(root, "Без субтитрів YouTube")
+        button(other, "Читати субтитри з екрана", 0xFF243042.toInt(), 52) { CaptionService.instance?.end(); ocr = true; start() }
+        button(other, "Слухати звук відео", 0xFF243042.toInt(), 52) { CaptionService.instance?.end(); ocr = false; start() }
+
+        label(root, "Приватність: у режимі YouTube читаються лише субтитри. Звук і екран обробляються " +
+            "на телефоні. З онлайн-перекладом англійський текст надсилається в Google.", 12f, muted, 20)
         setContentView(android.widget.ScrollView(this).apply {
-            setBackgroundColor(0xFF101418.toInt()); addView(box)
+            setBackgroundColor(0xFF0D131C.toInt()); addView(root)
         })
     }
 
@@ -543,6 +704,7 @@ class CaptureService : Service() {
     private var voice: Voice? = null
     private var ocr = false
     private var screen: ScreenReader? = null
+    private val better by lazy { Translate(this, translator) }
     @Volatile private var running = false
     private val translator = Translation.getClient(
         TranslatorOptions.Builder().setSourceLanguage(TranslateLanguage.ENGLISH)
@@ -692,7 +854,8 @@ class CaptureService : Service() {
     private fun finish(text: String) {
         if (!running || !text.trim().contains(" ")) return
         phrase++
-        translator.translate(text).addOnSuccessListener {
+        better.run(text) {
+            if (!running) return@run
             lastUk = it
             show(it)
             if (running) voice?.speak(it)
@@ -702,6 +865,7 @@ class CaptureService : Service() {
     override fun onDestroy() {
         running = false
         screen?.close()
+        better.close()
         main.removeCallbacksAndMessages(null)
         try { record?.stop() } catch (e: Exception) { }
         projection?.stop()
@@ -754,3 +918,26 @@ extra = dict(frontend="characters", has_espeak="0", add_blank="1", blank_id="0",
 with open("app/src/main/assets/voice/uk_UA-ukrainian_tts-medium.onnx", "ab") as f:
     f.write(b"".join(meta(k, v) for k, v in extra.items()))
 print("Voice ready")
+
+import subprocess, sys, zipfile, glob
+from pathlib import Path
+subprocess.run([sys.executable,"-m","pip","install","-q","--break-system-packages","marisa-trie"],check=True)
+subprocess.run([sys.executable,"-m","pip","download","-q","--no-deps","ukrainian-word-stress==2.1.0","-d","ws"],check=True)
+import marisa_trie
+trie = marisa_trie.BytesTrie()
+trie.frombytes(zipfile.ZipFile(glob.glob("ws/*.whl")[0]).read("ukrainian_word_stress/data/stress.trie"))
+words = {}
+for word, value in trie.iteritems():
+    # лише слова з одним можливим наголосом
+    if b"\xff" in value:
+        found = {item.partition(b"\xfe")[0] for item in value.split(b"\xff") if item}
+    else:
+        found = {value}
+    if len(found) == 1 and word == word.lower():
+        positions = list(found.pop())
+        if positions:
+            words[word] = ",".join(map(str, positions))
+out = Path("app/src/main/assets/stress.txt")
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_bytes("".join(f"{w}\t{words[w]}\n" for w in sorted(words)).encode())
+print("Stress dictionary:", len(words))
