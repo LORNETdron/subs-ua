@@ -44,6 +44,11 @@ F["app/src/main/AndroidManifest.xml"] = '''<manifest xmlns:android="http://schem
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service android:name=".Probe" android:exported="false"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/probe" />
+        </service>
         <service android:name=".CaptureService" android:foregroundServiceType="mediaProjection" />
     </application>
 </manifest>
@@ -74,9 +79,9 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
         exec.execute {
             try {
                 val dir = File(app.filesDir, "voice")
-                val ok = File(app.filesDir, "voice.ok")
+                val ok = File(app.filesDir, "voice3.ok")
                 if (!ok.exists()) { copy("voice", dir); ok.createNewFile() }
-                val vits = OfflineTtsVitsModelConfig(model = File(dir, "uk_UA-lada-x_low.onnx").path,
+                val vits = OfflineTtsVitsModelConfig(model = File(dir, "uk_UA-ukrainian_tts-medium.onnx").path,
                     tokens = File(dir, "tokens.txt").path, dataDir = File(dir, "espeak-ng-data").path)
                 engine = OfflineTts(config = OfflineTtsConfig(model = OfflineTtsModelConfig(vits = vits, numThreads = 2)))
                 onState("Український голос готовий")
@@ -91,7 +96,7 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
             // якщо вже є дві новіші фрази, цю пропускаємо
             if (closed || latest.get() - id >= 2) return@execute
             try {
-                val a = engine?.generate(text, 0, if (latest.get() > id) 1.5f else 1.2f) ?: return@execute
+                val a = engine?.generate(text.lowercase(), app.getSharedPreferences("s", 0).getInt("voice", 0), if (latest.get() > id) 1.5f else 1.2f) ?: return@execute
                 play(a.samples, a.sampleRate)
             } catch (e: Throwable) { onState("Помилка озвучки: " + e.message) }
         }
@@ -132,6 +137,57 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
     }
 }
 '''
+F["app/src/main/java/ua/subs/CaptionTracker.kt"] = '''package ua.subs
+
+// Вирішує, які нові слова субтитрів уже час озвучити
+class CaptionTracker {
+    private var words = listOf<String>()
+    private var spoken = listOf<String>()
+    private var changedAt = 0L
+
+    private fun key(w: String) = w.lowercase().filter { it.isLetterOrDigit() }
+
+    // OCR інколи плутає одну літеру
+    private fun same(a: String, b: String) = a == b ||
+        (a.length > 3 && a.length == b.length && a.indices.count { a[it] != b[it] } == 1)
+
+    private fun overlap(old: List<String>, new: List<String>): Int {
+        for (n in minOf(old.size, new.size) downTo 1)
+            if ((0 until n).all { same(old[old.size - n + it], new[it]) }) return n
+        return 0
+    }
+
+    private fun fresh(): List<String> {
+        val keys = words.map { key(it) }
+        val line = " " + spoken.joinToString(" ") + " "
+        if (line.contains(" " + keys.joinToString(" ") + " ")) return emptyList()
+        return words.drop(overlap(spoken, keys))
+    }
+
+    private fun emit(): String? {
+        val new = fresh()
+        if (new.size < 2) return null
+        spoken = (spoken + new.map { key(it) }).takeLast(40)
+        return new.joinToString(" ")
+    }
+
+    fun update(text: String, now: Long): String? {
+        val next = text.split(" ").filter { key(it).isNotEmpty() }
+        var out: String? = null
+        if (next.isNotEmpty() && next.map { key(it) } != words.map { key(it) }) {
+            // субтитр повністю змінився: спершу віддаємо те, що не встигли
+            if (overlap(words.map { key(it) }, next.map { key(it) }) == 0) out = emit()
+            words = next
+            changedAt = now
+        }
+        if (out != null) return out
+        val new = fresh()
+        val wait = now - changedAt
+        val sentence = new.lastOrNull()?.let { it.endsWith(".") || it.endsWith("?") || it.endsWith("!") } == true
+        return if (new.size >= 8 || (sentence && wait >= 300) || wait >= 900) emit() else null
+    }
+}
+'''
 F["app/src/main/java/ua/subs/ScreenReader.kt"] = '''package ua.subs
 
 import android.content.Context
@@ -158,9 +214,7 @@ class ScreenReader(private val context: Context, private val projection: MediaPr
     private var height = 0
     private var busy = false
     private var closed = false
-    private var seen = ""
-    private var spoken = listOf<String>()
-    private var changedAt = 0L
+    private val tracker = CaptionTracker()
 
     private val tick = object : Runnable {
         override fun run() {
@@ -190,40 +244,35 @@ class ScreenReader(private val context: Context, private val projection: MediaPr
     private fun grab() {
         if (busy) return
         val image = reader?.acquireLatestImage()
-        if (image == null) { settle(); return }
+        if (image == null) { feed(""); return }
         val plane = image.planes[0]
         val full = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, image.height, Bitmap.Config.ARGB_8888)
         full.copyPixelsFromBuffer(plane.buffer)
         image.close()
         // вертикально відео зверху, горизонтально субтитри внизу
-        val top = if (height > width) height * 10 / 100 else height * 55 / 100
-        val bottom = if (height > width) height * 40 / 100 else height * 96 / 100
+        val top = if (height > width) height * 18 / 100 else height * 55 / 100
+        val bottom = if (height > width) height * 31 / 100 else height * 96 / 100
         val crop = Bitmap.createBitmap(full, 0, top, width, bottom - top)
         busy = true
         ocr.process(InputImage.fromBitmap(crop, 0))
             .addOnSuccessListener { result ->
                 // субтитри це центровані рядки; решту (кнопки, логотипи) відкидаємо
-                val text = result.textBlocks.flatMap { it.lines }.filter {
+                val lines = result.textBlocks.flatMap { it.lines }
+                // видно кнопки плеєра з часом: цей кадр пропускаємо
+                val controls = lines.any { Regex("[0-9]+:[0-9][0-9]").containsMatchIn(it.text) }
+                val text = if (controls) "" else lines.filter {
                     val r = it.boundingBox
-                    r != null && Math.abs(r.centerX() - width / 2) < width / 5 && it.text.contains(" ")
+                    r != null && Math.abs(r.centerX() - width / 2) < width / 5 && it.text.contains(" ") &&
+                        it.text.count { c -> c.isLetter() || c == ' ' } > it.text.length * 8 / 10
                 }.joinToString(" ") { it.text }
-                if (text != seen) { seen = text; changedAt = SystemClock.elapsedRealtime() }
-                else settle()
+                feed(text)
             }
             .addOnCompleteListener { busy = false }
     }
 
-    // озвучуємо лише нові слова, коли текст перестав змінюватися
-    private fun settle() {
-        if (closed || seen.isBlank() || SystemClock.elapsedRealtime() - changedAt < 350) return
-        val words = seen.split(" ").filter { it.isNotBlank() }
-        val keys = words.map { w -> w.lowercase().filter { it.isLetterOrDigit() } }
-        var overlap = minOf(keys.size, spoken.size)
-        while (overlap > 0 && spoken.takeLast(overlap) != keys.take(overlap)) overlap--
-        val fresh = words.drop(overlap)
-        if (fresh.size < 2 || spoken.joinToString(" ").contains(keys.joinToString(" "))) return
-        spoken = keys
-        onPhrase(fresh.joinToString(" "))
+    private fun feed(text: String) {
+        if (closed) return
+        tracker.update(text, SystemClock.elapsedRealtime())?.let(onPhrase)
     }
 
     fun close() {
@@ -233,6 +282,48 @@ class ScreenReader(private val context: Context, private val projection: MediaPr
         reader?.close()
         ocr.close()
     }
+}
+'''
+F["app/src/main/res/xml/probe.xml"] = '''<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowContentChanged|typeWindowStateChanged"
+    android:packageNames="com.google.android.youtube"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
+    android:canRetrieveWindowContent="true"
+    android:notificationTimeout="300" />
+'''
+F["app/src/main/java/ua/subs/Probe.kt"] = '''package ua.subs
+
+import android.accessibilityservice.AccessibilityService
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+
+// Діагностика: які тексти YouTube віддає службі доступності.
+// Зберігається лише в пам'яті, нікуди не надсилається.
+class Probe : AccessibilityService() {
+    companion object { val seen = LinkedHashSet<String>() }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        walk(rootInActiveWindow ?: return, 0)
+        while (seen.size > 150) seen.remove(seen.first())
+    }
+
+    private fun walk(n: AccessibilityNodeInfo, depth: Int) {
+        if (depth > 40) return
+        val text = (n.text ?: n.contentDescription)?.toString()
+        if (!text.isNullOrBlank() && n.isVisibleToUser) {
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            val id = n.viewIdResourceName?.substringAfter('/') ?: "-"
+            val line = id + " | y=" + r.top + " | " + text.take(100)
+            seen.remove(line)
+            seen.add(line)
+        }
+        for (i in 0 until n.childCount) walk(n.getChild(i) ?: continue, depth + 1)
+    }
+
+    override fun onInterrupt() {}
 }
 '''
 F["app/src/main/java/ua/subs/MainActivity.kt"] = '''package ua.subs
@@ -270,7 +361,7 @@ class MainActivity : Activity() {
             text = t; isAllCaps = false; textSize = 18f; setTextColor(Color.WHITE); stateListAnimator = null
             background = GradientDrawable().apply { setColor(color); cornerRadius = 48f }
             setOnClickListener { action() }
-            box.addView(this, LinearLayout.LayoutParams(-1, 170).apply { bottomMargin = 32 })
+            box.addView(this, LinearLayout.LayoutParams(-1, 160).apply { bottomMargin = 24 })
         }
         box.addView(label("Субтитри UA", 34f, Color.WHITE))
         box.addView(label("Переклад англійських відео українською. Увімкніть на відео англійські субтитри.", 16f, 0xFFA8B3BD.toInt()))
@@ -278,14 +369,40 @@ class MainActivity : Activity() {
         button("▶  Читати субтитри", 0xFF1F8A5B.toInt()) { ocr = true; start() }
         button("🎧  Слухати звук (без субтитрів)", 0xFF2D5D8A.toInt()) { ocr = false; start() }
         button("■  Зупинити", 0xFFB23A48.toInt()) { stopService(Intent(this, CaptureService::class.java)) }
+        val names = listOf("Лада (жіночий)", "Микита (чоловічий)", "Тетяна (жіночий)")
+        val prefs = getSharedPreferences("s", 0)
+        lateinit var pick: Button
+        pick = button("Голос: " + names[prefs.getInt("voice", 0)], 0xFF5A4A8A.toInt()) {
+            val next = (prefs.getInt("voice", 0) + 1) % names.size
+            prefs.edit().putInt("voice", next).apply()
+            pick.text = "Голос: " + names[next]
+            val v = voice ?: Voice(this) { m -> runOnUiThread { status.text = m } }
+            voice = v
+            v.speak("Привіт! Це мій голос.")
+        }
         button("🔊  Перевірити голос", 0xFF2D3640.toInt()) {
             val phrase = "Привіт! Український голос працює."
             val v = voice ?: Voice(this) { m -> runOnUiThread { status.text = m } }
             voice = v
             v.speak(phrase)
         }
+        box.addView(label("Тест субтитрів YouTube", 18f, Color.WHITE))
+        button("1. Увімкнути службу доступності", 0xFF2D3640.toInt()) {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        button("2. Скопіювати звіт", 0xFF2D3640.toInt()) {
+            val report = Probe.seen.joinToString("\\n")
+            if (report.isEmpty()) status.text = "Звіт порожній: увімкніть службу й відкрийте відео з CC"
+            else {
+                getSystemService(android.content.ClipboardManager::class.java)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("report", report))
+                status.text = "Скопійовано рядків: " + Probe.seen.size
+            }
+        }
         box.addView(status)
-        setContentView(box)
+        setContentView(android.widget.ScrollView(this).apply {
+            setBackgroundColor(0xFF101418.toInt()); addView(box)
+        })
     }
 
     override fun onDestroy() { voice?.close(); super.onDestroy() }
@@ -526,8 +643,8 @@ print("Model ready")
 import tarfile
 libs = Path("app/libs"); libs.mkdir(parents=True, exist_ok=True)
 REL = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
-urllib.request.urlretrieve(f"{REL}/v1.12.14/sherpa-onnx-1.12.14.aar", libs / "sherpa-onnx.aar")
-VOICE = "vits-piper-uk_UA-lada-x_low"
+urllib.request.urlretrieve(f"{REL}/v1.12.26/sherpa-onnx-1.12.26.aar", libs / "sherpa-onnx.aar")
+VOICE = "vits-piper-uk_UA-ukrainian_tts-medium"
 urllib.request.urlretrieve(f"{REL}/tts-models/{VOICE}.tar.bz2", "voice.tar.bz2")
 with tarfile.open("voice.tar.bz2") as t:
     for m in t.getmembers():
@@ -535,4 +652,17 @@ with tarfile.open("voice.tar.bz2") as t:
             target = Path("app/src/main/assets/voice") / m.name.split("/", 1)[1]
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(t.extractfile(m).read())
+# ця модель читає по літерах: вмикаємо такий режим у її описі
+def num(n):
+    out = b""
+    while n > 127:
+        out += bytes([n & 127 | 128]); n >>= 7
+    return out + bytes([n])
+def meta(k, v):
+    e = b"\x0a" + num(len(k)) + k.encode() + b"\x12" + num(len(v)) + v.encode()
+    return b"\x72" + num(len(e)) + e
+extra = dict(frontend="characters", has_espeak="0", add_blank="1", blank_id="0", bos_id="1",
+             eos_id="2", use_eos_bos="1", pad_id="0", punctuation="")
+with open("app/src/main/assets/voice/uk_UA-ukrainian_tts-medium.onnx", "ab") as f:
+    f.write(b"".join(meta(k, v) for k, v in extra.items()))
 print("Voice ready")
