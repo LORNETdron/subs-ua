@@ -17,7 +17,7 @@ F["app/build.gradle.kts"] = '''plugins {
 android {
     namespace = "ua.subs"
     compileSdk = 35
-    defaultConfig { applicationId = "ua.subs"; minSdk = 33; targetSdk = 35; versionCode = 1; versionName = "0.2"; ndk { abiFilters += "arm64-v8a" } }
+    defaultConfig { applicationId = "ua.subs"; minSdk = 33; targetSdk = 35; versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt(); versionName = "0.3." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0"); ndk { abiFilters += "arm64-v8a" } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
@@ -111,10 +111,12 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
             if (closed || id <= stopAt || latest.get() - id >= (if (waits) 6 else 2)) return@execute
             try {
                 val low = Numbers.apply(text).replace(0x2019.toChar(), 39.toChar())
+                val from = android.os.SystemClock.elapsedRealtime()
                 val a = engine?.generate(stress?.apply(low) ?: low, app.getSharedPreferences("s", 0).getInt("voice", 0),
                     // відстаємо: говоримо трохи швидше
                     app.getSharedPreferences("s", 0).getFloat("speed", 1.3f) .let { if (latest.get() > id) minOf(it + 0.2f, 1.6f) else minOf(it, 1.6f) })
                     ?: return@execute
+                Translate.log.addLast("голос: " + (android.os.SystemClock.elapsedRealtime() - from) + " мс")
                 play(a.samples, a.sampleRate, id)
             } catch (e: Throwable) { onState("Помилка озвучки: " + e.message) }
         }
@@ -217,7 +219,7 @@ class CaptionTracker {
         val new = fresh()
         val wait = now - changedAt
         val sentence = new.lastOrNull()?.let { it.endsWith(".") || it.endsWith("?") || it.endsWith("!") } == true
-        return if (new.size >= 16 || (sentence && wait >= 300) || wait >= 1500) emit() else null
+        return if (new.size >= 16 || (sentence && wait >= 250) || wait >= 1000) emit() else null
     }
 }
 '''
@@ -390,8 +392,8 @@ class CaptionService : AccessibilityService() {
         view = v
         paused = false
         seenAt = SystemClock.elapsedRealtime()
-        val box = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; background = android.graphics.drawable.GradientDrawable().apply { setColor(0xE6000000.toInt()); cornerRadius = 36f } }
-        v.setTextColor(0xFFFFD45C.toInt())
+        val box = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; background = android.graphics.drawable.GradientDrawable().apply { setColor(0xF0000000.toInt()); cornerRadius = 36f; setStroke(3, 0xFF8B5CF6.toInt()) } }
+        v.setTextColor(Color.WHITE)
         fun key(label: String, action: (TextView) -> Unit) = TextView(this).apply {
             text = label; textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
             setOnClickListener { action(this) }
@@ -540,11 +542,12 @@ class Translate(private val context: Context, private val offline: Translator) {
 
     fun run(text: String, done: (String) -> Unit) {
         if (exec.isShutdown) return
+        val from = android.os.SystemClock.elapsedRealtime()
         exec.execute {
             val online = if (context.getSharedPreferences("s", 0).getBoolean("online", false)) fetch(text) else null
             main.post {
                 if (exec.isShutdown) return@post
-                if (online != null) { note(text, online, "онлайн"); done(online) }
+                if (online != null) { note(text, online, "онлайн " + (android.os.SystemClock.elapsedRealtime() - from) + " мс"); done(online) }
                 else offline.translate(text)
                     .addOnSuccessListener { note(text, it, "телефон"); done(it) }
                     .addOnFailureListener { note(text, "ПОМИЛКА " + it.message, "телефон") }
@@ -624,6 +627,45 @@ object Numbers {
     }
 }
 '''
+F["app/src/main/java/ua/subs/Ridge.kt"] = '''package ua.subs
+
+import android.content.Context
+import android.graphics.*
+import android.view.View
+import kotlin.math.exp
+import kotlin.math.sin
+
+// Фіолетовий "гірський хребет" з ліній
+class Ridge(context: Context) : View(context) {
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val fill = Paint().apply { color = Color.BLACK }
+
+    private fun hill(u: Float, c: Float, w: Float) = exp(-((u - c) / w) * ((u - c) / w))
+
+    override fun onDraw(canvas: Canvas) {
+        val d = resources.displayMetrics.density
+        val rows = 28
+        for (i in 0 until rows) {
+            val path = Path()
+            val base = height * 0.56f + i * height * 0.015f
+            for (k in 0..90) {
+                val u = k / 90f
+                val h = 0.50f * hill(u, 0.40f + i * 0.004f, 0.13f) + 0.34f * hill(u, 0.70f - i * 0.003f, 0.11f) +
+                    0.14f * hill(u, 0.17f, 0.09f)
+                val rough = sin(u * 61f + i * 0.45f) * 0.010f + sin(u * 23f + i * 0.2f) * 0.014f
+                val y = base - height * (h * (1f - i / 40f) + rough)
+                if (k == 0) path.moveTo(0f, y) else path.lineTo(u * width, y)
+            }
+            val under = Path(path).apply { lineTo(width.toFloat(), height.toFloat()); lineTo(0f, height.toFloat()); close() }
+            canvas.drawPath(under, fill)
+            line.color = Color.argb(if (i == 0) 255 else 170 - i * 5, 150, 105, 255)
+            line.strokeWidth = if (i == 0) 2f * d else 0.9f * d
+            if (i == 0) line.setShadowLayer(14f * d, 0f, 0f, 0xFFA855F7.toInt()) else line.clearShadowLayer()
+            canvas.drawPath(path, line)
+        }
+    }
+}
+'''
 F["app/src/main/java/ua/subs/MainActivity.kt"] = '''package ua.subs
 
 import android.Manifest
@@ -648,35 +690,44 @@ class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var badge: TextView
-    private val ink = 0xFF0E1A2B.toInt()
-    private val surface = 0xFF17263D.toInt()
-    private val sky = 0xFF2F7DF6.toInt()
-    private val wheat = 0xFFFFD45C.toInt()
-    private val soft = 0xFF93A4BD.toInt()
+    private val violet = 0xFF8B5CF6.toInt()
+    private val lilac = 0xFFB79CFF.toInt()
+    private val muted = 0xFF8E86A8.toInt()
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun shape(color: Int, radius: Int) =
-        GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+    private fun panel(radius: Int, vararg colors: Int) = GradientDrawable(
+        GradientDrawable.Orientation.LEFT_RIGHT, colors).apply {
+        cornerRadius = dp(radius).toFloat(); setStroke(dp(1), 0xFF231A3A.toInt())
+    }
     private fun text(t: String, size: Float, color: Int) = TextView(this).apply {
         text = t; textSize = size; setTextColor(color)
     }
     private fun LinearLayout.put(v: android.view.View, top: Int = 0, height: Int = -2) =
         addView(v, LinearLayout.LayoutParams(-1, if (height > 0) dp(height) else height).apply { topMargin = dp(top) })
-
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun centered(t: String, size: Float, color: Int) =
+        text(t, size, color).apply { gravity = android.view.Gravity.CENTER }
 
     private fun row(list: LinearLayout, title: String, value: () -> String, click: () -> Unit) {
-        val right = text(value(), 15f, wheat).apply { gravity = android.view.Gravity.END }
+        val right = text(value(), 14f, lilac)
         val line = LinearLayout(this).apply {
-            gravity = android.view.Gravity.CENTER_VERTICAL; setPadding(dp(18), dp(16), dp(18), dp(16))
-            val press = android.util.TypedValue()
-            theme.resolveAttribute(android.R.attr.selectableItemBackground, press, true)
-            setBackgroundResource(press.resourceId)
-            addView(text(title, 16f, Color.WHITE), LinearLayout.LayoutParams(0, -2, 1f))
+            gravity = android.view.Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(15), dp(16), dp(15))
+            addView(text(title, 15f, Color.WHITE), LinearLayout.LayoutParams(0, -2, 1f))
             addView(right)
             setOnClickListener { click(); right.text = value() }
         }
         list.put(line)
+    }
+
+    private fun stat(bar: LinearLayout, title: String, value: () -> String, click: () -> Unit) {
+        val number = centered(value(), 17f, Color.WHITE).apply { typeface = android.graphics.Typeface.DEFAULT_BOLD }
+        val box = column().apply {
+            setPadding(0, dp(12), 0, dp(12))
+            put(centered(title, 12f, lilac))
+            put(number, 4)
+            setOnClickListener { click(); number.text = value() }
+        }
+        bar.addView(box, LinearLayout.LayoutParams(0, -2, 1f))
     }
 
     private fun speaker() = voice ?: Voice(this) { m -> runOnUiThread { status.text = m } }.also { voice = it }
@@ -704,68 +755,69 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         val prefs = getSharedPreferences("s", 0)
-        val root = column().apply { setPadding(dp(20), dp(28), dp(20), dp(28)) }
-        root.put(text("Субтитри UA", 30f, Color.WHITE).apply { typeface = android.graphics.Typeface.DEFAULT_BOLD })
-        badge = text("", 13f, soft)
+        fun flip(key: String) = prefs.edit().putBoolean(key, !prefs.getBoolean(key, false)).apply()
+        window.isNavigationBarContrastEnforced = false
+        window.decorView.setBackgroundColor(Color.BLACK)
+        val root = column().apply { setPadding(dp(18), dp(14), dp(18), dp(24)) }
+        root.put(centered("Субтитри UA", 15f, muted))
+        badge = centered("", 12f, muted)
         root.put(badge, 4)
-
-        // приклад того, що побачить глядач
-        val screen = column().apply { background = shape(Color.BLACK, 20); setPadding(dp(18), dp(36), dp(18), dp(16)) }
-        screen.put(text("I can't believe it worked!", 14f, soft).apply { gravity = android.view.Gravity.CENTER })
-        screen.put(text("Не можу повірити, що вийшло!", 19f, wheat).apply { gravity = android.view.Gravity.CENTER }, 8)
-        root.put(screen, 20)
+        root.put(Ridge(this), 4, 230)
+        root.put(centered("YouTube українською", 27f, Color.WHITE))
+        status = centered("Увімкніть на відео англійські CC", 13f, muted)
+        root.put(status, 6)
 
         root.put(Button(this).apply {
-            text = "Перекласти YouTube"; isAllCaps = false; textSize = 19f; setTextColor(Color.WHITE)
-            stateListAnimator = null; background = shape(sky, 18); setOnClickListener { translateYouTube() }
-        }, 16, 62)
-        root.put(text("Зупинити переклад", 15f, soft).apply {
-            gravity = android.view.Gravity.CENTER; setPadding(0, dp(14), 0, dp(14))
+            text = "Почати переклад"; isAllCaps = false; textSize = 16f; setTextColor(Color.WHITE)
+            stateListAnimator = null; background = panel(12, violet, 0xFF9D6BFF.toInt())
+            elevation = dp(8).toFloat(); outlineSpotShadowColor = violet
+            setOnClickListener { translateYouTube() }
+        }, 18, 56)
+        root.put(centered("Зупинити", 14f, lilac).apply {
+            setPadding(0, dp(14), 0, dp(14))
             setOnClickListener {
                 CaptionService.instance?.end()
                 stopService(Intent(this@MainActivity, CaptureService::class.java))
                 status.text = "Переклад зупинено"
             }
         })
-        status = text("Увімкніть на відео англійські субтитри (CC)", 13f, wheat)
-        root.put(status)
 
-        fun section(title: String): LinearLayout {
-            root.put(text(title, 18f, Color.WHITE), 28)
-            return column().apply { background = shape(surface, 16) }.also { root.put(it, 10) }
-        }
-        fun flip(key: String) = prefs.edit().putBoolean(key, !prefs.getBoolean(key, false)).apply()
-
-        val voiceList = section("Озвучка")
+        val stats = LinearLayout(this).apply { background = panel(14, 0xFF0C0914.toInt(), 0xFF2A1B52.toInt(), 0xFF0C0914.toInt()) }
         val names = listOf("Лада", "Микита", "Тетяна")
-        row(voiceList, "Голос", { names[prefs.getInt("voice", 0)] }) {
+        stat(stats, "Голос", { names[prefs.getInt("voice", 0)] }) {
             prefs.edit().putInt("voice", (prefs.getInt("voice", 0) + 1) % 3).apply()
             speaker().speak("Привіт! Це мій голос.")
         }
         val speeds = listOf(1.1f, 1.3f, 1.5f)
-        row(voiceList, "Швидкість", { prefs.getFloat("speed", 1.3f).toString() }) {
+        stat(stats, "Швидкість", { prefs.getFloat("speed", 1.3f).toString() + "×" }) {
             val next = speeds.firstOrNull { it > prefs.getFloat("speed", 1.3f) + 0.05f } ?: speeds[0]
             prefs.edit().putFloat("speed", next).apply()
         }
-        row(voiceList, "Відео під час озвучки", { if (prefs.getBoolean("pause", false)) "Пауза" else "Тихіше" }) { flip("pause") }
-        row(voiceList, "Перевірити голос", { "▶" }) { speaker().speak("Привіт! Український голос працює.") }
+        stat(stats, "Переклад", { if (prefs.getBoolean("online", false)) "Онлайн" else "Офлайн" }) { flip("online") }
+        root.put(stats, 6)
 
-        val translation = section("Переклад")
-        row(translation, "Спосіб", { if (prefs.getBoolean("online", false)) "Онлайн" else "На телефоні" }) { flip("online") }
-        row(translation, "Скопіювати журнал", { Translate.log.size.toString() }) {
+        fun card(title: String): LinearLayout = column().apply {
+            background = panel(14, 0xFF0C0914.toInt(), 0xFF0C0914.toInt())
+            put(text(title, 13f, muted).apply { setPadding(dp(16), dp(14), dp(16), 0) })
+            root.put(this, 14)
+        }
+        val sound = card("Озвучка")
+        row(sound, "Відео під час озвучки", { if (prefs.getBoolean("pause", false)) "Пауза" else "Тихіше" }) { flip("pause") }
+        row(sound, "Перевірити голос", { "▶" }) { speaker().speak("Привіт! Український голос працює.") }
+        val more = card("Інші режими")
+        row(more, "Читати текст з екрана", { "→" }) { CaptionService.instance?.end(); ocr = true; start() }
+        row(more, "Слухати звук відео", { "→" }) { CaptionService.instance?.end(); ocr = false; start() }
+        row(more, "Скопіювати журнал", { Translate.log.size.toString() }) {
             getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(
                 android.content.ClipData.newPlainText("log", Translate.log.joinToString(10.toChar().toString())))
-            status.text = "Журнал скопійовано, фраз: " + Translate.log.size
+            status.text = "Журнал скопійовано, рядків: " + Translate.log.size
         }
 
-        val other = section("Якщо субтитрів YouTube немає")
-        row(other, "Читати текст з екрана", { "›" }) { CaptionService.instance?.end(); ocr = true; start() }
-        row(other, "Слухати звук відео", { "›" }) { CaptionService.instance?.end(); ocr = false; start() }
-
-        root.put(text("У режимі YouTube читаються лише субтитри. Звук і екран обробляються на телефоні. " +
-            "З онлайн-перекладом англійський текст надсилається в Google.", 12f, soft), 24)
+        root.put(centered("У режимі YouTube читаються лише субтитри. Звук і екран обробляються на телефоні. " +
+            "З онлайн-перекладом англійський текст надсилається в Google.", 11f, muted), 20)
+        root.put(centered("Версія " + packageManager.getPackageInfo(packageName, 0).versionName, 11f, muted), 8)
         setContentView(android.widget.ScrollView(this).apply {
-            setBackgroundColor(ink); fitsSystemWindows = true; addView(root)
+            setBackgroundColor(Color.BLACK); fitsSystemWindows = true; addView(root)
         })
     }
 
