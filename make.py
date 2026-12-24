@@ -921,7 +921,8 @@ print("Voice ready")
 
 import subprocess, sys, zipfile, glob
 from pathlib import Path
-subprocess.run([sys.executable,"-m","pip","install","-q","--break-system-packages","marisa-trie"],check=True)
+subprocess.run([sys.executable,"-m","pip","install","-q","--target","pytools","marisa-trie"],check=True)
+sys.path.insert(0, str(Path("pytools").resolve()))
 subprocess.run([sys.executable,"-m","pip","download","-q","--no-deps","ukrainian-word-stress==2.1.0","-d","ws"],check=True)
 import marisa_trie
 trie = marisa_trie.BytesTrie()
