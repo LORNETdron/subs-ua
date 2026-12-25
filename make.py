@@ -102,7 +102,7 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
         }
     }
 
-    fun speak(text: String) {
+    fun speak(text: String, female: Boolean? = null) {
         if (closed) return
         val id = latest.incrementAndGet()
         exec.execute {
@@ -112,7 +112,7 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
             try {
                 val low = Numbers.apply(text).replace(0x2019.toChar(), 39.toChar())
                 val from = android.os.SystemClock.elapsedRealtime()
-                val a = engine?.generate(stress?.apply(low) ?: low, app.getSharedPreferences("s", 0).getInt("voice", 0),
+                val a = engine?.generate(stress?.apply(low) ?: low, app.getSharedPreferences("s", 0).getInt("voice", 0).let { if (it == 3) (if (female == true) 0 else 1) else it },
                     // відстаємо: говоримо трохи швидше
                     app.getSharedPreferences("s", 0).getFloat("speed", 1.3f) .let { if (latest.get() > id) minOf(it + 0.2f, 1.6f) else minOf(it, 1.6f) })
                     ?: return@execute
@@ -420,6 +420,7 @@ class CaptionService : AccessibilityService() {
 
     fun end() {
         main.removeCallbacks(tick)
+        stopService(android.content.Intent(this, CaptureService::class.java))
         bar?.let { getSystemService(WindowManager::class.java).removeView(it) }
         bar = null
         view = null
@@ -466,8 +467,12 @@ class CaptionService : AccessibilityService() {
         else if (now - seenAt > 15000) view?.text = "Не бачу субтитрів: увімкніть англійські CC"
         val phrase = tracker.update(latest, SystemClock.elapsedRealtime()) ?: return
         val t = translator ?: return
+        val female = if (getSharedPreferences("s", 0).getInt("voice", 0) == 3) Speaker.female() else null
         online?.run(phrase) {
-            if (translator === t) { view?.text = it; voice?.speak(it) }
+            if (translator === t) {
+                val uk = if (female == true) Feminine.apply(it) else it
+                view?.text = uk; voice?.speak(uk, female)
+            }
         }
     }
 
@@ -666,6 +671,94 @@ class Ridge(context: Context) : View(context) {
     }
 }
 '''
+F["app/src/main/java/ua/subs/Speaker.kt"] = '''package ua.subs
+
+// Визначає за висотою голосу, хто говорить: чоловік чи жінка
+object Speaker {
+    private val frame = ShortArray(640)
+    private var filled = 0
+    private val pitches = ArrayDeque<Pair<Long, Float>>()
+    private var last: Boolean? = null
+
+    @Synchronized fun reset() { pitches.clear(); filled = 0; last = null }
+
+    @Synchronized fun feed(buf: ByteArray, n: Int, now: Long) {
+        var i = 0
+        while (i + 1 < n) {
+            frame[filled++] = ((buf[i].toInt() and 255) or (buf[i + 1].toInt() shl 8)).toShort()
+            i += 2
+            if (filled == frame.size) { pitch()?.let { pitches.addLast(now to it) }; filled = 0 }
+        }
+        while (pitches.isNotEmpty() && now - pitches.first().first > 4000) pitches.removeFirst()
+    }
+
+    // автокореляція: шукаємо період у межах 75..350 Гц
+    private fun pitch(): Float? {
+        var energy = 0.0
+        for (s in frame) energy += s.toDouble() * s
+        if (energy / frame.size < 250_000.0) return null
+        val score = DoubleArray(214)
+        for (lag in 45 until 214) {
+            var ab = 0.0; var aa = 0.0; var bb = 0.0
+            for (i in 0 until frame.size - lag) {
+                val a = frame[i].toDouble(); val b = frame[i + lag].toDouble()
+                ab += a * b; aa += a * a; bb += b * b
+            }
+            score[lag] = ab / (Math.sqrt(aa * bb) + 1.0)
+        }
+        val best = score.maxOrNull() ?: return null
+        if (best < 0.7) return null
+        var lag = (46 until 213).firstOrNull { score[it] > best * 0.9 && score[it] >= score[it - 1] && score[it] >= score[it + 1] } ?: return null
+        return 16000f / lag
+    }
+
+    @Synchronized fun female(): Boolean? {
+        if (pitches.size >= 6) {
+            // нижня частина діапазону розрізняє голоси краще за середину
+            val low = pitches.map { it.second }.sorted()[pitches.size * 3 / 10]
+            if (low > 164f) last = true else if (low < 156f) last = false
+        }
+        return last
+    }
+}
+
+// Переводить фрази від першої особи в жіночий рід ("я зробив" -> "я зробила")
+object Feminine {
+    private val skip = setOf("не", "вже", "щойно", "просто", "тільки", "так", "б", "би", "ніколи", "ще", "також",
+        "дійсно", "теж", "це", "його", "її", "їх", "тебе", "вас", "зараз", "навіть", "справді", "б,")
+    private val fixed = mapOf("готовий" to "готова", "радий" to "рада", "рад" to "рада", "впевнений" to "впевнена",
+        "повинен" to "повинна", "згоден" to "згодна", "щасливий" to "щаслива", "сам" to "сама", "міг" to "могла",
+        "зміг" to "змогла", "допоміг" to "допомогла", "приніс" to "принесла", "ліг" to "лягла",
+        "мусив" to "мусила", "винен" to "винна", "здивований" to "здивована", "схвильований" to "схвильована")
+
+    private fun change(w: String): String? = fixed[w] ?: when {
+        w.length < 2 -> null
+        w.endsWith("йшов") -> w.dropLast(2) + "ла"
+        w.endsWith("вся") -> w.dropLast(3) + "лася"
+        w.endsWith("всь") -> w.dropLast(3) + "лась"
+        w.endsWith("ав") || w.endsWith("ив") || w.endsWith("ів") || w.endsWith("яв") ||
+            w.endsWith("ув") || w.endsWith("їв") -> w.dropLast(1) + "ла"
+        else -> null
+    }
+
+    fun apply(text: String): String {
+        var me = false
+        return text.split(" ").joinToString(" ") { token ->
+            val word = token.trim { !it.isLetter() && it != '\\'' }
+            val low = word.lowercase()
+            var out = token
+            if (low == "я") me = true
+            else if (me && low !in skip) {
+                val new = change(low)
+                if (new == null) me = false
+                else out = token.replace(word, if (word[0].isUpperCase()) new.replaceFirstChar { it.uppercase() } else new)
+            }
+            if (token.any { it in ".,!?;:" }) me = false
+            out
+        }
+    }
+}
+'''
 F["app/src/main/java/ua/subs/MainActivity.kt"] = '''package ua.subs
 
 import android.Manifest
@@ -740,7 +833,18 @@ class MainActivity : Activity() {
             return
         }
         stopService(Intent(this, CaptureService::class.java))
+        if (getSharedPreferences("s", 0).getInt("voice", 0) == 3) {
+            // щоб чути, хто говорить, потрібен доступ до звуку
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            else startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 3)
+            return
+        }
         service.begin()
+        openYouTube()
+    }
+
+    private fun openYouTube() {
         val youtube = packageManager.getLaunchIntentForPackage("com.google.android.youtube")
         if (youtube != null) startActivity(youtube) else moveTaskToBack(true)
     }
@@ -783,9 +887,9 @@ class MainActivity : Activity() {
         })
 
         val stats = LinearLayout(this).apply { background = panel(14, 0xFF0C0914.toInt(), 0xFF2A1B52.toInt(), 0xFF0C0914.toInt()) }
-        val names = listOf("Лада", "Микита", "Тетяна")
+        val names = listOf("Лада", "Микита", "Тетяна", "Авто")
         stat(stats, "Голос", { names[prefs.getInt("voice", 0)] }) {
-            prefs.edit().putInt("voice", (prefs.getInt("voice", 0) + 1) % 3).apply()
+            prefs.edit().putInt("voice", (prefs.getInt("voice", 0) + 1) % 4).apply()
             speaker().speak("Привіт! Це мій голос.")
         }
         val speeds = listOf(1.1f, 1.3f, 1.5f)
@@ -835,6 +939,11 @@ class MainActivity : Activity() {
     }
 
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        if (request == 3 && result == RESULT_OK && data != null) {
+            CaptionService.instance?.begin()
+            startForegroundService(Intent(this, CaptureService::class.java).putExtra("data", data).putExtra("pitch", true))
+            openYouTube()
+        }
         if (request == 2 && result == RESULT_OK && data != null) {
             startForegroundService(Intent(this, CaptureService::class.java).putExtra("data", data).putExtra("ocr", ocr))
             moveTaskToBack(true)
@@ -889,13 +998,16 @@ class CaptureService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         running = true
         ocr = intent.getBooleanExtra("ocr", false)
-        showOverlay()
-        voice = Voice(this) { m -> if (m.startsWith("Помилка")) show(m) }
+        val pitchOnly = intent.getBooleanExtra("pitch", false)
+        Speaker.reset()
+        if (!pitchOnly) showOverlay()
+        if (!pitchOnly) voice = Voice(this) { m -> if (m.startsWith("Помилка")) show(m) }
         projection = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(Activity.RESULT_OK, data)
         projection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { stopSelf() }
         }, main)
+        if (pitchOnly) { listenPitch(); return START_NOT_STICKY }
         show("Завантажую модель перекладу…")
         translator.downloadModelIfNeeded()
             .addOnSuccessListener { if (running) { if (ocr) read() else capture() } }
@@ -919,6 +1031,25 @@ class CaptureService : Service() {
     // горизонтально субтитри відео внизу, тому наша смужка зверху
     private fun place() = if (ocr && resources.configuration.orientation ==
         android.content.res.Configuration.ORIENTATION_LANDSCAPE) Gravity.TOP else Gravity.BOTTOM
+
+    private fun listenPitch() {
+        val config = AudioPlaybackCaptureConfiguration.Builder(projection!!)
+            .addMatchingUsage(AudioAttributes.USAGE_MEDIA).build()
+        val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+        val r = AudioRecord.Builder().setAudioFormat(format).setBufferSizeInBytes(32000)
+            .setAudioPlaybackCaptureConfig(config).build()
+        record = r
+        r.startRecording()
+        Thread {
+            val buf = ByteArray(3200)
+            while (running) {
+                val n = r.read(buf, 0, buf.size)
+                if (n > 0) Speaker.feed(buf, n, SystemClock.elapsedRealtime())
+            }
+            r.release()
+        }.start()
+    }
 
     private fun showOverlay() {
         view = TextView(this).apply {
@@ -965,6 +1096,7 @@ class CaptureService : Service() {
                     silent = if ((0 until n).all { buf[it] == 0.toByte() }) silent + 1 else 0
                     if (silent == 100) show("Звуку не чути: відео без звуку або застосунок забороняє захоплення.")
                     val now = SystemClock.elapsedRealtime()
+                    Speaker.feed(buf, n, now)
                     if (rec.acceptWaveForm(buf, n)) {
                         finish(JSONObject(rec.result).optString("text"))
                         last = ""
@@ -1025,7 +1157,8 @@ class CaptureService : Service() {
             if (!running) return@run
             lastUk = it
             show(it)
-            if (running) voice?.speak(it)
+            val female = if (getSharedPreferences("s", 0).getInt("voice", 0) == 3) Speaker.female() else null
+            if (running) voice?.speak(if (female == true) Feminine.apply(it) else it, female)
         }
     }
 
