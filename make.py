@@ -102,7 +102,7 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
         }
     }
 
-    fun speak(text: String, female: Boolean? = null) {
+    fun speak(text: String, female: Boolean? = null, force: Boolean = false) {
         if (closed) return
         val id = latest.incrementAndGet()
         exec.execute {
@@ -112,7 +112,7 @@ class Voice(context: Context, private val onState: (String) -> Unit) {
             try {
                 val low = Numbers.apply(text).replace(0x2019.toChar(), 39.toChar())
                 val from = android.os.SystemClock.elapsedRealtime()
-                val a = engine?.generate(stress?.apply(low) ?: low, app.getSharedPreferences("s", 0).getInt("voice", 0).let { if (it == 3) (if (female == true) 0 else 1) else it },
+                val a = engine?.generate(stress?.apply(low) ?: low, app.getSharedPreferences("s", 0).getInt("voice", 0).let { if (it == 3 || force) (if (female == true) 0 else 1) else it },
                     // відстаємо: говоримо трохи швидше
                     app.getSharedPreferences("s", 0).getFloat("speed", 1.3f) .let { if (latest.get() > id) minOf(it + 0.2f, 1.6f) else minOf(it, 1.6f) })
                     ?: return@execute
@@ -209,6 +209,7 @@ class CaptionTracker {
     fun update(text: String, now: Long): String? {
         val next = text.split(" ").filter { key(it).isNotEmpty() }
         var out: String? = null
+        if (next.isEmpty() && now - changedAt > 2500 && fresh().isEmpty()) { spoken = emptyList(); words = emptyList() }
         if (next.isNotEmpty() && next.map { key(it) } != words.map { key(it) }) {
             // субтитр повністю змінився: спершу віддаємо те, що не встигли
             if (overlap(words.map { key(it) }, next.map { key(it) }) == 0) out = emit()
@@ -361,6 +362,7 @@ class CaptionService : AccessibilityService() {
     private var view: TextView? = null
     private var bar: LinearLayout? = null
     private var paused = false
+    private var forced: Boolean? = null
     private var seenAt = 0L
     private var insideAt = 0L
     private var tracker = CaptionTracker()
@@ -406,6 +408,10 @@ class CaptionService : AccessibilityService() {
             if (paused) { voice?.stop(); view?.text = "Переклад на паузі" }
             else { tracker = CaptionTracker(); view?.text = "Перекладаю…" }
         }, LinearLayout.LayoutParams(130, -1))
+        box.addView(key(if (forced == null) "А" else if (forced == true) "♀" else "♂") { b ->
+            forced = when (forced) { null -> false; false -> true; else -> null }
+            b.text = if (forced == null) "А" else if (forced == true) "♀" else "♂"
+        }, LinearLayout.LayoutParams(110, -1))
         box.addView(key("✕") { end() }, LinearLayout.LayoutParams(130, -1))
         bar = box
         getSystemService(WindowManager::class.java).addView(box, place())
@@ -467,11 +473,13 @@ class CaptionService : AccessibilityService() {
         else if (now - seenAt > 15000) view?.text = "Не бачу субтитрів: увімкніть англійські CC"
         val phrase = tracker.update(latest, SystemClock.elapsedRealtime()) ?: return
         val t = translator ?: return
-        val female = if (getSharedPreferences("s", 0).getInt("voice", 0) == 3) Speaker.female() else null
+        val auto = getSharedPreferences("s", 0).getInt("voice", 0) == 3
+        val female = forced ?: if (auto) Speaker.female() else null
+        if (auto) Translate.log.addLast("стать: " + (if (female == true) "жінка" else "чоловік") + ", " + Speaker.info)
         online?.run(phrase) {
             if (translator === t) {
                 val uk = if (female == true) Feminine.apply(it) else it
-                view?.text = uk; voice?.speak(uk, female)
+                view?.text = uk; voice?.speak(uk, female, forced != null)
             }
         }
     }
@@ -679,6 +687,8 @@ object Speaker {
     private var filled = 0
     private val pitches = ArrayDeque<Pair<Long, Float>>()
     private var last: Boolean? = null
+    var info = "немає звуку"
+        private set
 
     @Synchronized fun reset() { pitches.clear(); filled = 0; last = null }
 
@@ -713,10 +723,14 @@ object Speaker {
     }
 
     @Synchronized fun female(): Boolean? {
-        if (pitches.size >= 6) {
+        if (pitches.size >= 8) {
             // нижня частина діапазону розрізняє голоси краще за середину
             val low = pitches.map { it.second }.sorted()[pitches.size * 3 / 10]
             if (low > 164f) last = true else if (low < 156f) last = false
+            info = low.toInt().toString() + " Гц, кадрів " + pitches.size
+            pitches.clear()
+        } else info = "замало голосу, кадрів " + pitches.size + " (лишаю попередній)"
+        if (false) {
         }
         return last
     }
@@ -866,7 +880,7 @@ class MainActivity : Activity() {
         root.put(centered("Субтитри UA", 15f, muted))
         badge = centered("", 12f, muted)
         root.put(badge, 4)
-        root.put(Ridge(this), 4, 230)
+        root.put(Ridge(this), 4, 170)
         root.put(centered("YouTube українською", 27f, Color.WHITE))
         status = centered("Увімкніть на відео англійські CC", 13f, muted)
         root.put(status, 6)
@@ -877,14 +891,14 @@ class MainActivity : Activity() {
             elevation = dp(8).toFloat(); outlineSpotShadowColor = violet
             setOnClickListener { translateYouTube() }
         }, 18, 56)
-        root.put(centered("Зупинити", 14f, lilac).apply {
-            setPadding(0, dp(14), 0, dp(14))
+        root.put(centered("Зупинити", 15f, lilac).apply {
+            setPadding(0, dp(15), 0, dp(15)); background = panel(12, Color.BLACK, Color.BLACK)
             setOnClickListener {
                 CaptionService.instance?.end()
                 stopService(Intent(this@MainActivity, CaptureService::class.java))
                 status.text = "Переклад зупинено"
             }
-        })
+        }, 10)
 
         val stats = LinearLayout(this).apply { background = panel(14, 0xFF0C0914.toInt(), 0xFF2A1B52.toInt(), 0xFF0C0914.toInt()) }
         val names = listOf("Лада", "Микита", "Тетяна", "Авто")
@@ -898,7 +912,10 @@ class MainActivity : Activity() {
             prefs.edit().putFloat("speed", next).apply()
         }
         stat(stats, "Переклад", { if (prefs.getBoolean("online", false)) "Онлайн" else "Офлайн" }) { flip("online") }
-        root.put(stats, 6)
+        stats.dividerDrawable = GradientDrawable().apply { setColor(0xFF3A2A66.toInt()); setSize(dp(1), 0) }
+        stats.showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+        stats.dividerPadding = dp(12)
+        root.put(stats, 14)
 
         fun card(title: String): LinearLayout = column().apply {
             background = panel(14, 0xFF0C0914.toInt(), 0xFF0C0914.toInt())
@@ -939,6 +956,8 @@ class MainActivity : Activity() {
     }
 
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        if ((request == 2 || request == 3) && result != RESULT_OK)
+            status.text = "Без дозволу на захоплення екрана переклад не запуститься"
         if (request == 3 && result == RESULT_OK && data != null) {
             CaptionService.instance?.begin()
             startForegroundService(Intent(this, CaptureService::class.java).putExtra("data", data).putExtra("pitch", true))
@@ -1181,7 +1200,13 @@ for name, body in F.items():
 
 import io, urllib.request, zipfile
 NAME = "vosk-model-small-en-us-0.15"
-data = urllib.request.urlopen(f"https://alphacephei.com/vosk/models/{NAME}.zip", timeout=300).read()
+for attempt in range(3):
+    try:
+        data = urllib.request.urlopen(f"https://alphacephei.com/vosk/models/{NAME}.zip", timeout=300).read()
+        break
+    except Exception:
+        if attempt == 2:
+            raise
 assets = Path("app/src/main/assets/model")
 with zipfile.ZipFile(io.BytesIO(data)) as z:
     for item in z.infolist():
